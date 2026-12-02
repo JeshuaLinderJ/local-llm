@@ -1,5 +1,110 @@
 # Changelog
 
+## 1.1.3 — 2026-12-02 (Phase 1: MTPLX knob testing)
+
+**Discovery: Qwen 27B at 262k context fails on this Mac**
+
+- Memory guard blocks Qwen 27B warmup due to insufficient free memory:
+  - Model weights: 19.3 GB
+  - System available: ~1.9-2.9 GiB (varies)
+  - Warmup needs: ~20+ GB (19.3 GB weights + working memory)
+  - Guard action: refuses request to prevent OOM freeze
+  - This is intentional behavior, not a bug
+
+**Phase 0 baseline committed**: E4B cold baseline at 64k context cap
+  - 8k tokens: 51.1 tok/s (cold)
+  - 64k tokens: error (exceeds oMLX 64k context limit)
+
+**MTPLX knobs tested**:
+  - `--context-window 8192`: Still failed warmup (memory guard)
+  - `MTPLX_SESSION_BANK_MAX_BYTES=0`: Rejected (must be positive)
+  - `--no-mtp`: Not tested (requires cold restart after model change)
+
+**E4B on oMLX is utility model**:
+  - Small enough to fit in RAM
+  - 64k context limit (oMLX constraint)
+  - 62 tok/s decode rate (verified in Phase 0)
+
+**Next steps**:
+  - Wait for 8pm to access remote models (owner constraint)
+  - Or run on machine with more free RAM
+
+## 1.1.2 — 2026-12-02 (`local-llm bench`)
+
+Answers "will this model run better on that engine?" with a number instead of
+an inference. Times a fixed prompt against an already-running engine and reads
+each engine's **own** per-request telemetry, so the figure is the engine's
+claim, not the client's arithmetic.
+
+- `local-llm bench <engine> [model] [--runs N] [--max-tokens N] [--tokens N]`
+  fires identical requests (temperature 0, streaming, deterministic prompt of
+  roughly `--tokens` tokens) and prints TTFT + decode tok/s per run, the
+  median, and appends every row to `~/.local/state/local-llm/bench.csv`.
+- Telemetry sources, in preference order:
+  - MTPLX: `~/.mtplx/logs/request-log-{port}.jsonl` (`decode_tok_s`,
+    `ttft_s`, `cached_tokens`), falling back to
+    `~/.mtplx/metrics/flight-{port}.jsonl` `ev:"end"` events.
+  - oMLX: the `Chat completion: … (N tok/s) … stream_model_ttft=Xs` line in
+    `~/.local/state/local-llm/logs/omlx.log` (or `~/.omlx/logs/server.log`).
+  - Everything else: client-side TTFT plus `completion_tokens` from the
+    response `usage`, reported as `[client]`.
+- Reads only the bytes written after the request (`stat().st_size` mark), so a
+  5 MB flight recorder or a long server log is never re-parsed.
+- Refuses a stopped engine rather than starting one: the model, context and
+  quantization under test must be the ones already loaded.
+- `cached_tokens` in a row is a prefix-cache hit; run 1 should be cold for a
+  fair A/B, and the tool says so when it isn't.
+- Smoke run (same E4B checkpoint, 1,069-token prompt, ctx 65536):
+
+  | engine | run | TTFT | decode |
+  |---|---|---|---|
+  | mtplx (AR, no MTP) | 1 cold | 3.15 s | 40.9 t/s |
+  | mtplx (AR, no MTP) | 2 warm | 0.01 s | 53.4 t/s (cached 1070) |
+  | omlx | 1 | 1.38 s | 62.1 t/s |
+  | omlx | 2 | 0.19 s | 61.7 t/s |
+
+  Non-MTP models give MTPLX nothing to speculate on; on this checkpoint oMLX
+  is ahead both cold and warm.
+- Tests: 14 new (`tests/test_bench.py`) for prompt determinism, both MTPLX
+  parsers (including torn lines, zero-completion rows, orphaned requests),
+  the oMLX line (including keeping the last of two), offset-only reads, client
+  fallback, engine-telemetry preference, CSV header/quoting, and the stopped /
+  ambiguous-model refusals.
+
+## 1.1.1 — 2026-12-02 (MTPLX serves the whole cache)
+
+MTPLX was modeled as "verified MTP packs only". It is not: `mtplx serve`
+accepts any MLX checkpoint in the folders it has been given, and serves it
+autoregressively. Verified on this machine — `mtplx serve --model
+~/.local/share/local-llm/omlx-models/NVIDIA-Nemotron-3.5-Bolt-E4B-MLX-4bit
+--no-mtp` reached `/health` in 9 s (`tier: architecture-compatible-but-
+unverified`, `can_run: true`). The Qwen3-Coder-Next 48B-A3B is the same case:
+no `mtp.safetensors`, runs fine, just without speculative decode.
+
+- New `mtplx_model_dirs()`: reads `model_dir` / `model_dirs` from
+  `~/.mtplx/config.toml` (the same file `mtplx folders` prints). Fallback when
+  absent is `~/.mtplx/models` only — MTPLX never claims a folder it was not
+  told about.
+- `_classify` now adds `mtplx` to `Model.also` for MLX checkpoints inside those
+  folders. `engine` is unchanged (omlx stays the optimal engine), so routing
+  and `default_model` behave exactly as before.
+- `up mtplx <model>` accepts `also` models and passes `--no-mtp`, which is what
+  the daemon needs without trained MTP heads. Without the flag it probes for a
+  draft head and exits 4 (`gate=false`). Verified packs are unaffected.
+- `local-llm list` shows an "also servable — AR only, no MTP weights" block
+  under MTPLX, so the AR set is visible instead of hidden.
+- `sync` advertises those AR models under the `mtplx` provider when MTPLX is
+  down (2 packs + 4 AR here). `primary` still prefers a verified pack; start one
+  of the AR models and `sync` makes it primary via the live registry.
+- Assistant/draft checkpoints (`*AssistantForCausalLM`, e.g. Gemma 4's MTP
+  drafter) are excluded from the AR set: they are not chat models.
+- Served-id note: a server started from MTPLX.app keeps the app's id (no
+  `mtplx-` prefix). After `local-llm up mtplx <model>` the id matches the
+  config again, because `--model-id` is always passed.
+- Tests: 8 new (`tests/test_local_llm.py`) covering folder detection, the
+  no-config fallback, assistant exclusion, `find_model`, provider ids, the
+  `--no-mtp` argv, and GGUF refusal.
+
 ## 1.1.0 — 2026-12-02 (OpenUI generative UI)
 
 - `local-llm openui`: `status | install | remove | prompt | render` for the
