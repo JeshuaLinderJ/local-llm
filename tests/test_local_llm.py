@@ -207,3 +207,126 @@ def test_sync_atomic_replace_no_partial(llm, monkeypatch):
         llm.cmd_sync(None)
     assert json.loads(llm.CONFIG.read_text()) == before
     assert not [p for p in llm.CONFIG.parent.iterdir() if p.name.startswith(".opencode.")]
+
+
+# ------------------------------------------- MTPLX serves the whole cache
+def _mtplx_cfg(llm, dirs):
+    """Write the app's own config.toml: the folders MTPLX accepts models from."""
+    d = llm.HOME / ".mtplx"
+    d.mkdir(parents=True, exist_ok=True)
+    body = f"model_dir = {json.dumps(str(dirs[0]))}\n"
+    body += f"model_dirs = {json.dumps([str(x) for x in dirs[1:]])}\n"
+    (d / "config.toml").write_text(body)
+    llm._MTPLX_DIRS = None
+
+
+def _coder(llm, tmp_path):
+    d = tmp_path / "Qwen3-Coder-Next-REAP-48B-A3B-4bit-mlx"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "config.json").write_text(json.dumps(
+        {"architectures": ["Qwen3NextForCausalLM"], "max_position_embeddings": 262144}))
+    (d / "weights.safetensors").write_bytes(b"0")
+    return d
+
+
+def test_mtplx_detects_mlx_in_configured_folder(llm, tmp_path):
+    """A non-MTP checkpoint in MTPLX's own cache is servable (AR), not a pack."""
+    root = llm.HOME / ".lmstudio/models"
+    d = root / "toby1991/Qwen3-Coder-Next-REAP-48B-A3B-4bit-mlx"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "config.json").write_text(json.dumps({"architectures": ["Qwen3NextForCausalLM"]}))
+    (d / "weights.safetensors").write_bytes(b"0")
+    _mtplx_cfg(llm, [llm.HOME / ".mtplx/models", root])
+
+    m = next(x for x in llm.scan_models() if x.name.startswith("Qwen3-Coder"))
+    # omlx stays the optimal engine; MTPLX is the second way to run it
+    assert m.engine == "omlx"
+    assert "mtplx" in m.also and "lmstudio" in m.also
+
+
+def test_mtplx_does_not_claim_folders_it_was_not_told_about(llm, tmp_path):
+    """No config.toml -> only ~/.mtplx/models is guessed, nothing else."""
+    d = llm.HOME / ".lmstudio/models/Acme/G"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "config.json").write_text(json.dumps({"architectures": ["Gemma4ForCausalLM"]}))
+    (d / "weights.safetensors").write_bytes(b"0")
+    assert llm.mtplx_model_dirs() == [llm.HOME / ".mtplx/models"]
+
+    m = next(x for x in llm.scan_models() if x.name == "G")
+    assert m.also == ["lmstudio"]
+
+
+def test_mtplx_skips_draft_assistant_models(llm, tmp_path):
+    root = llm.HOME / ".lmstudio/models"
+    d = root / "mlx-community/gemma-4-31B-it-assistant-bf16"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "config.json").write_text(json.dumps(
+        {"architectures": ["Gemma4AssistantForCausalLM"]}))
+    (d / "weights.safetensors").write_bytes(b"0")
+    _mtplx_cfg(llm, [root])
+
+    m = next(x for x in llm.scan_models() if x.name.startswith("gemma-4"))
+    assert "mtplx" not in m.also
+
+
+def test_find_model_mtplx_reaches_also_models(llm):
+    m = M(llm, "toby1991/Qwen3-Coder-Next", "Qwen3-Coder-Next-REAP-48B-A3B-4bit-mlx",
+          "/p", "lmstudio", engine="omlx", also=["lmstudio", "mtplx"])
+    assert llm.find_model([m], "mtplx", "coder") is m
+
+
+def test_provider_mtplx_advertises_ar_models(llm):
+    m = M(llm, "toby1991/Qwen3-Coder-Next", "Qwen3-Coder-Next-REAP-48B-A3B-4bit-mlx",
+          "/p", "lmstudio", engine="omlx", also=["lmstudio", "mtplx"], ctx=262144)
+    out = llm._provider_models([m], "mtplx", [])
+    assert "mtplx-qwen3-coder-next-reap-48b-a3b-4bit-mlx" in out
+
+
+def _arm_up(llm, monkeypatch):
+    """Keep up_mtplx off the machine: no app, no port, capture the argv."""
+    seen: dict = {}
+    monkeypatch.setattr(llm, "mtplx_bin", lambda: "/bin/mtplx")
+    monkeypatch.setattr(llm, "mtplx_app_running", lambda: False)
+    monkeypatch.setattr(llm, "mtplx_app_owned", lambda: False)
+    monkeypatch.setattr(llm, "healthy", lambda engine, timeout=1.5: False)
+
+    def fake_spawn(engine, cmd, model=None, ctx=None, wait=0):
+        seen["cmd"] = cmd
+        return 4242
+
+    monkeypatch.setattr(llm, "spawn", fake_spawn)
+    return seen
+
+
+def test_up_mtplx_ar_model_passes_no_mtp(llm, monkeypatch, tmp_path):
+    d = _coder(llm, tmp_path)
+    m = M(llm, "toby1991/Qwen3-Coder-Next", d.name, str(d), "lmstudio",
+          engine="omlx", also=["lmstudio", "mtplx"], ctx=262144,
+          arch="Qwen3NextForCausalLM")
+    seen = _arm_up(llm, monkeypatch)
+
+    assert llm.up_mtplx([m], "coder", None) == 0
+    cmd = seen["cmd"]
+    assert "--no-mtp" in cmd
+    assert cmd[cmd.index("--model-id") + 1] == "mtplx-qwen3-coder-next-reap-48b-a3b-4bit-mlx"
+
+
+def test_up_mtplx_pack_does_not_pass_no_mtp(llm, monkeypatch, tmp_path):
+    d = tmp_path / "pack"
+    d.mkdir()
+    (d / "mtp.safetensors").write_bytes(b"0")
+    m = M(llm, "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed-FP16",
+          "Youssofal--Qwen3.8-27B-MTPLX-Optimized-Speed-FP16", str(d), "lmstudio",
+          engine="mtplx", ctx=262144)
+    seen = _arm_up(llm, monkeypatch)
+
+    assert llm.up_mtplx([m], None, None) == 0
+    assert "--no-mtp" not in seen["cmd"]
+
+
+def test_up_mtplx_refuses_model_outside_its_folders(llm, monkeypatch):
+    seen = _arm_up(llm, monkeypatch)
+    gg = M(llm, "Acme/Qwen3.8-27B-GGUF", "Qwen3.8-27B-GGUF", "/a/Q", "lmstudio",
+           fmt="gguf", engine="omlx")
+    assert llm.up_mtplx([gg], "qwen", None) == 1
+    assert "cmd" not in seen

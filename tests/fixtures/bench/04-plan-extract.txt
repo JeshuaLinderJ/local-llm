@@ -1,0 +1,5 @@
+Read the excerpt and return a compact checklist of only the concrete actions, in order. Do not add advice.
+
+Excerpt:
+Phase 0: snapshot the current git SHA, engine status, and free disk. Ask the owner the decision gates before editing. Implement a provenance JSON for bench. Run one cold baseline and one warm baseline, then commit the results with fixtures.
+Phase 1: test one MTPLX knob at a time. Adopt a flag only with at least a 10% median gain and no new memory refusal. Record a before/after JSON pair and a changelog line for every adopted flag.

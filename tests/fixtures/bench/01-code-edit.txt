@@ -1,0 +1,10 @@
+You are reviewing a small Python helper in a CLI. Return only a corrected function and one sentence explaining the bug.
+
+def median(values):
+    values = sorted(values)
+    n = len(values)
+    if n % 2:
+        return values[n // 2]
+    return (values[n // 2] + values[n // 2 + 1]) / 2
+
+The function is called with an empty list during startup and must return None instead of raising. It is also called with a one-element list. Keep the signature and style.

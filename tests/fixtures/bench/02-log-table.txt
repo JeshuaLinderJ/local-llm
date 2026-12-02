@@ -1,0 +1,5 @@
+Turn these three JSON records into one Markdown table with columns: prompt_tokens, completion_tokens, decode_tok_s, ttft_s, session_cache_hit. Preserve values; use an em dash for missing fields. Return the table only.
+
+{"prompt_tokens": 8437, "completion_tokens": 64, "decode_tok_s": 0.72, "ttft_s": 21.5, "session_cache_hit": false}
+{"prompt_tokens": 12962, "completion_tokens": 26, "decode_tok_s": 16.56, "ttft_s": 43.9, "session_cache_hit": true}
+{"prompt_tokens": 473, "completion_tokens": 117, "decode_tok_s": 60.1, "session_cache_hit": true}

@@ -1,0 +1,3 @@
+Polish this changelog paragraph. Keep the meaning, keep it under 70 words, and do not add claims that are not present.
+
+Bench now writes a provenance JSON beside the CSV. The JSON records the served model id, the exact engine argv, the git short SHA, paged-KV mode, MTP acceptance, peak memory, and any error. It also records the median decode rate and TTFT so two runs can be compared without guessing which model or flags produced them.

@@ -9,7 +9,7 @@ Engines and ports:
     lmstudio    1234    LM Studio headless server (lms)
     ollama      11434   GGUF (importable)
 
-Commands: list | up | down | status | sync | openui | logs | doctor | env
+Commands: list | up | down | status | sync | openui | bench | logs | doctor | env
 Everything is terminal-only; no GUI is ever opened.
 """
 
@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import signal
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -30,7 +31,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "1.1.0"
+__version__ = "1.1.2"
 HOME = Path.home()
 STATE = HOME / ".local/state/local-llm"
 LOGS = STATE / "logs"
@@ -151,6 +152,52 @@ def _mtplx_served_id(name: str) -> str:
 def _mtplx_pack(path: Path) -> bool:
     """A verified MTPLX pack: draft head + signed runtime contract."""
     return (path / "mtplx_runtime.json").is_file() or (path / "mtp.safetensors").is_file()
+
+
+_MTPLX_DIRS: list[Path] | None = None
+
+
+def mtplx_model_dirs() -> list[Path]:
+    """The folders MTPLX itself treats as its cache.
+
+    Source of truth is the app's own config (`mtplx folders` prints the same
+    lines). MTPLX serves any MLX checkpoint that lives in one of these, in
+    plain autoregressive mode when it has no MTP weights. Verified out of band:
+    `mtplx serve --model <dir> --no-mtp` reaches /health in ~9s on a 3.9 GB
+    checkpoint (tier: architecture-compatible-but-unverified, can_run: true).
+    """
+    global _MTPLX_DIRS
+    if _MTPLX_DIRS is not None:
+        return _MTPLX_DIRS
+    dirs: list[Path] = []
+    cfg = HOME / ".mtplx/config.toml"
+    try:
+        import tomllib
+        data = tomllib.loads(cfg.read_text())
+        for key in ("model_dir", "model_dirs"):
+            v = data.get(key)
+            if isinstance(v, str) and v:
+                dirs.append(Path(v).expanduser())
+            elif isinstance(v, list):
+                dirs.extend(Path(str(x)).expanduser() for x in v if x)
+    except Exception:
+        pass
+    if not dirs:
+        dirs = [HOME / ".mtplx/models"]
+    _MTPLX_DIRS = [Path(os.path.realpath(d)) for d in dirs]
+    return _MTPLX_DIRS
+
+
+def _mtplx_can_serve(path: Path) -> bool:
+    """True when a checkpoint sits in a folder MTPLX has been told to use."""
+    rp = Path(os.path.realpath(path))
+    for d in mtplx_model_dirs():
+        try:
+            rp.relative_to(d)
+            return True
+        except ValueError:
+            continue
+    return False
 
 
 def engine_for(arg: str) -> str | None:
@@ -308,6 +355,12 @@ def _classify(m: Model) -> None:
     m.engine = "omlx"
     # every MLX model can also be loaded by LM Studio; GGUF by both LM Studio and Ollama
     m.also = ["lmstudio"] if m.fmt == "mlx" else ["lmstudio", "ollama"]
+    if (m.fmt == "mlx" and "assistant" not in m.arch.lower()
+            and _mtplx_can_serve(Path(m.path))):
+        # MTPLX serves any MLX checkpoint in its cache folders, autoregressively
+        # (`--no-mtp`) when the checkpoint ships no MTP weights. It stays second
+        # choice: omlx remains the optimal engine for non-MTP models.
+        m.also.append("mtplx")
 
 
 def _mlx_model(org_dir: Path | None, repo_dir: Path, source: str) -> Model | None:
@@ -461,7 +514,7 @@ def find_model(models: list[Model], engine: str, query: str) -> Model | None:
     ql = q.lower()
     exp = os.path.expanduser(q)
     qn = re.sub(r"[^a-z0-9]+", "", ql)
-    own = [m for m in models if m.engine == engine]
+    own = [m for m in models if m.engine == engine or engine in m.also]
     rest = [m for m in models if m.engine != engine]
 
     for group in (own, rest):
@@ -689,15 +742,18 @@ def up_mtplx(models: list[Model], query: str | None, ctx: int | None,
         return 1
     model = find_model(models, "mtplx", query) if query else default_model(models, "mtplx")
     if not model:
-        print(red("No MTPLX pack cached (a pack needs mtp.safetensors + mtplx_runtime.json)."))
-        print(dim("  pull one: mtplx pull Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed-FP16"))
+        print(red("No MTPLX model cached."))
+        print(dim("  pull a pack: mtplx pull Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed-FP16"))
         return 1
-    if model.engine != "mtplx":
-        print(red(f"{model.repo} is not an MTPLX pack — MTPLX serves verified MTP packs only, never GGUF."))
+    if model.engine != "mtplx" and "mtplx" not in model.also:
+        print(red(f"{model.repo} cannot be served by MTPLX — it is not in an MTPLX model folder."))
         if model.fmt == "mlx":
             print(dim(f"  use: local-llm up omlx {model.name}"))
+        else:
+            print(dim("  MTPLX never serves GGUF."))
         return 1
 
+    contract = _mtplx_pack(Path(model.path))
     port = ENGINES["mtplx"]["port"]
     sid = _mtplx_served_id(model.name)
 
@@ -741,7 +797,16 @@ def up_mtplx(models: list[Model], query: str | None, ctx: int | None,
     cmd = [binary, "serve", "--model", model.path, "--model-id", sid,
            "--host", "127.0.0.1", "--port", str(port),
            "--context-window", str(ctx)]
-    print(dim(f"  model: {model.repo} ({model.arch}, {human(model.size)})  id={sid}  ctx={ctx}"))
+    if not contract:
+        # No trained MTP heads -> plain autoregressive. Without --no-mtp the
+        # daemon probes for a draft head and exits 4 ("gate=false").
+        cmd += ["--no-mtp"]
+    mode = "MTP" if contract else "AR only, no MTP weights"
+    print(dim(f"  model: {model.repo} ({model.arch}, {human(model.size)})  "
+              f"id={sid}  ctx={ctx}  {mode}"))
+    if not contract:
+        print(dim("  no MTP heads -> autoregressive, so MTPLX's speculative decode is off; "
+                  "you keep its session-bank cache and flight recorder"))
     # first load of a 20 GB pack on an M1 Max is slow: give it ten minutes
     return 0 if spawn("mtplx", cmd, model=sid, ctx=ctx, wait=600) else 1
 
@@ -979,7 +1044,9 @@ def _provider_models(models: list[Model], engine: str, live: list[dict]) -> dict
 
     if engine == "mtplx":
         # One chat model per server. While it runs, the live registry is the
-        # truth; while it is down, advertise the cached packs it can start.
+        # truth; while it is down, advertise every checkpoint MTPLX can start —
+        # verified packs plus the MLX models living in its cache folders.
+        pool = [m for m in models if m.engine == "mtplx" or "mtplx" in m.also]
         if live:
             for item in live:
                 mid = str(item.get("id") or "")
@@ -1427,6 +1494,7 @@ def cmd_list(args) -> int:
 
     rapid = [m for m in models if m.engine == "rapid-mlx"]
     mtp = [m for m in models if m.engine == "mtplx"]
+    mtp_ar = [m for m in models if "mtplx" in m.also]
     general = [m for m in models if m.fmt == "mlx" and m.engine not in ("rapid-mlx", "mtplx")]
     gguf = [m for m in models if m.fmt == "gguf"]
 
@@ -1437,12 +1505,16 @@ def cmd_list(args) -> int:
 
     mtp_port = ENGINES["mtplx"]["port"]
     print()
+    ar_note = f" + {len(mtp_ar)} AR" if mtp_ar else ""
     print(f"{bold('MTPLX')}  {dim(f'127.0.0.1:{mtp_port}')}  [{state('mtplx')}]  "
-          f"{dim(f'{len(mtp)} verified MTP pack(s) — one chat model per server')}")
+          f"{dim(f'{len(mtp)} verified MTP pack(s){ar_note} — one chat model per server')}")
     if mtp:
         _table(mtp)
     else:
         print(dim("  (none cached — mtplx pull Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed-FP16)"))
+    if mtp_ar:
+        print(dim("  also servable — AR only, no MTP weights (up mtplx <name>):"))
+        _table(mtp_ar)
 
     print()
     print(f"{bold('Rapid-MLX')}  {dim('127.0.0.1:8000')}  [{state('rapid-mlx')}]  "
@@ -1477,6 +1549,401 @@ def cmd_list(args) -> int:
     print(dim("  MTPLX packs are routed strictly to mtplx and excluded from omlx / mlx / "
               "lmstudio; Nemotron to rapid-mlx."))
     return 0
+
+
+# ------------------------------------------------------------------- bench
+BENCH_CSV = STATE / "bench.csv"
+_BENCH_BLOCK = (
+    "The quick brown fox jumps over the lazy dog. Pack my box with five dozen "
+    "liquor jugs. Sphinx of black quartz, judge my vow. How vexingly quick daft "
+    "zebras jump! Jackdaws love my big sphinx of quartz. The five boxing wizards "
+    "jump quickly. Bright vixens jump; dozy fowl quack. "
+)
+_OMLX_DONE = re.compile(
+    r"Chat completion: model=([^,\s]+), (\d+) tokens in ([\d.]+)s "
+    r"\(([\d.]+) tok/s\), prompt: (\d+)[^\n]*?stream_model_ttft=([\d.]+)s")
+
+
+def bench_prompt(target_tokens: int = 8192) -> str:
+    """A deterministic prompt of roughly `target_tokens` tokens (~4 chars each)."""
+    n = max(1, (target_tokens * 4) // len(_BENCH_BLOCK))
+    body = "".join(f"{i:05d} {_BENCH_BLOCK}\n" for i in range(n))
+    return ("Reference text follows. Read it, do not summarise it line by line.\n\n"
+            f"{body}\n"
+            "Question: in one paragraph, describe what the reference text is made of.\n")
+
+
+def bench_prompt_from_file(path: str) -> str:
+    """Read a fixed agent fixture as the bench prompt."""
+    return Path(path).expanduser().read_text(encoding="utf-8")
+
+
+def bench_paths(engine: str) -> dict[str, Path]:
+    """Where an engine records its own per-request timings, if anywhere."""
+    port = ENGINES[engine]["port"]
+    if engine == "mtplx":
+        return {"request-log": HOME / f".mtplx/logs/request-log-{port}.jsonl",
+                "flight": HOME / f".mtplx/metrics/flight-{port}.jsonl"}
+    if engine == "omlx":
+        return {"server-log": LOGS / "omlx.log",
+                "omlx-log": HOME / ".omlx/logs/server.log"}
+    return {}
+
+
+def bench_mark(engine: str) -> dict[str, int]:
+    """Byte offsets before the request, so we only read what it wrote."""
+    marks: dict[str, int] = {}
+    for name, path in bench_paths(engine).items():
+        try:
+            marks[name] = path.stat().st_size
+        except OSError:
+            marks[name] = 0
+    return marks
+
+
+def _read_from(path: Path, offset: int) -> str:
+    try:
+        with path.open("rb") as fh:
+            fh.seek(offset)
+            return fh.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def _parse_mtplx(txt: str, source: str) -> dict:
+    got: dict = {}
+    for line in txt.splitlines():
+        try:
+            r = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(r, dict):
+            continue
+        if source == "flight":
+            if r.get("ev") != "end" or not r.get("decode_tok_s"):
+                continue
+            row = {"ttft": r.get("ttft_s"), "tps": r.get("decode_tok_s"),
+                   "prompt": r.get("prompt_tokens"), "cached": r.get("cached_tokens"),
+                   "gen": r.get("gen"), "note": str(r.get("reason") or "")}
+        else:
+            if int(r.get("completion_tokens") or 0) < 1 or not r.get("decode_tok_s"):
+                continue
+            row = {"ttft": r.get("ttft_s"), "tps": r.get("decode_tok_s"),
+                   "prompt": r.get("prompt_tokens"), "cached": r.get("cached_tokens"),
+                   "gen": r.get("completion_tokens"), "note": ""}
+        row["source"] = source
+        got = row
+    return got
+
+
+def _parse_omlx(txt: str) -> dict:
+    got: dict = {}
+    for m in _OMLX_DONE.finditer(txt):
+        got = {"source": "omlx-log", "ttft": float(m.group(6)),
+               "tps": float(m.group(4)), "gen": int(m.group(2)),
+               "prompt": int(m.group(5)), "cached": None, "note": ""}
+    return got
+
+
+def bench_telemetry(engine: str, marks: dict[str, int]) -> dict:
+    """Engine-reported timings for the request that just finished, if it reports any."""
+    paths = bench_paths(engine)
+    order = ("request-log", "flight") if engine == "mtplx" else ("server-log", "omlx-log")
+    for name in order:
+        path = paths.get(name)
+        if not path:
+            continue
+        txt = _read_from(path, marks.get(name, 0))
+        got = _parse_mtplx(txt, name) if engine == "mtplx" else _parse_omlx(txt)
+        if got:
+            return got
+    return {}
+
+
+def bench_client(url: str, payload: dict, timeout: float) -> dict:
+    """One streaming completion. TTFT and token count measured client-side."""
+    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"),
+                                 headers={"Content-Type": "application/json"})
+    t0 = time.perf_counter()
+    ttft = None
+    chunks = 0
+    usage = None
+    raw_lines: list[str] = []
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            for raw in resp:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line:
+                    continue
+                if not line.startswith("data:"):
+                    raw_lines.append(line)
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    obj = json.loads(data)
+                except json.JSONDecodeError:
+                    continue
+                if obj.get("usage"):
+                    usage = obj["usage"]
+                for ch in obj.get("choices") or []:
+                    if (ch.get("delta") or {}).get("content"):
+                        if ttft is None:
+                            ttft = time.perf_counter() - t0
+                        chunks += 1
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", "replace")[:300]
+        return {"error": f"HTTP {e.code}: {body}"}
+    except Exception as e:
+        return {"error": str(e)}
+    elapsed = time.perf_counter() - t0
+    if chunks == 0 and raw_lines:  # a server that ignored stream=True
+        try:
+            obj = json.loads("\n".join(raw_lines))
+            usage = obj.get("usage") or usage
+            msg = (obj.get("choices") or [{}])[0].get("message") or {}
+            if msg.get("content"):
+                chunks = 1
+                ttft = elapsed
+        except (json.JSONDecodeError, AttributeError, IndexError):
+            pass
+    return {"ttft": ttft, "elapsed": elapsed, "chunks": chunks, "usage": usage}
+
+
+def _bench_row(engine: str, model: str, run: int, ctx, client: dict, tel: dict) -> dict:
+    usage = client.get("usage") or {}
+    prompt = tel.get("prompt") if tel.get("prompt") is not None else usage.get("prompt_tokens")
+    gen = tel.get("gen") if tel.get("gen") is not None else (
+        usage.get("completion_tokens") or client.get("chunks"))
+    if tel.get("tps"):
+        tps, ttft, source = tel["tps"], tel.get("ttft"), tel["source"]
+    else:
+        ttft = client.get("ttft")
+        span = (client.get("elapsed") or 0) - (ttft or 0)
+        tps = (gen / span) if (gen and span > 0) else None
+        source = "client"
+    return {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "engine": engine, "model": model,
+            "run": run, "ctx": ctx,
+            "ttft_s": round(ttft, 3) if isinstance(ttft, float) else ttft,
+            "tps": round(tps, 3) if isinstance(tps, float) else tps,
+            "prompt_tokens": prompt, "cached_tokens": tel.get("cached"),
+            "gen": gen, "source": source, "note": tel.get("note") or ""}
+
+
+def _bench_csv(row: dict) -> None:
+    cols = ("ts", "engine", "model", "run", "ctx", "ttft_s", "tps", "prompt_tokens",
+            "cached_tokens", "gen", "source", "note")
+    STATE.mkdir(parents=True, exist_ok=True)
+    new = not BENCH_CSV.is_file()
+    with BENCH_CSV.open("a") as fh:
+        if new:
+            fh.write(",".join(cols) + "\n")
+        vals = []
+        for c in cols:
+            v = row.get(c)
+            s = "" if v is None else str(v)
+            vals.append('"' + s.replace('"', "'") + '"' if "," in s else s)
+        fh.write(",".join(vals) + "\n")
+
+
+def _bench_print(row: dict) -> None:
+    def fmt(v, spec):
+        return "—" if v is None else format(v, spec)
+    src = row["source"]
+    line = (f"  run {row['run']}  ttft {fmt(row['ttft_s'], '.1f')}s  "
+            f"decode {fmt(row['tps'], '.2f')} t/s  "
+            f"prompt {fmt(row['prompt_tokens'], 'd')}  gen {fmt(row['gen'], 'd')}  "
+            f"{dim('[' + src + ']')}")
+    extra = []
+    if row.get("cached_tokens"):
+        extra.append(f"cached {row['cached_tokens']}")
+    if row.get("note"):
+        extra.append(str(row["note"]))
+    if extra:
+        line += dim("  " + ", ".join(extra))
+    print(line)
+
+
+# Repo root == the script file's parent directory (where `local-llm` lives).
+_REPO_ROOT = Path(__file__).resolve().parent
+
+# Provenance telemetry keys, in the order they appear in the JSON.
+_PROV_KEYS = ("paged_kv_quant_mode", "mtp_acceptance", "peak_memory_bytes",
+              "finish_reason", "session_cache_hit")
+
+
+def _git_provenance(root: Path) -> dict:
+    """Short SHA and dirty flag for `root`; nulls if it is not a git repo."""
+    sha = dirty = None
+    try:
+        r = subprocess.run(["git", "-C", str(root), "rev-parse", "--short", "HEAD"],
+                           capture_output=True, text=True, timeout=10)
+        if r.returncode == 0:
+            sha = r.stdout.strip() or None
+        s = subprocess.run(["git", "-C", str(root), "status", "--porcelain"],
+                           capture_output=True, text=True, timeout=10)
+        if s.returncode == 0:
+            dirty = bool(s.stdout.strip())
+    except Exception:
+        pass
+    return {"sha": sha, "dirty": dirty}
+
+
+def _bench_json_path(json_out: str | None) -> Path:
+    """Resolve --json-out; default is the per-date file under the repo's evals/results."""
+    if json_out:
+        return Path(json_out).expanduser()
+    return _REPO_ROOT / "evals" / "results" / (time.strftime("%Y-%m-%d") + ".json")
+
+
+def _bench_provenance(engine: str, marks: dict[str, int]) -> dict:
+    """Provenance telemetry from the engine's own request log, if it records any.
+
+    Taken verbatim from the record for the request that just finished (the same
+    filter `bench_telemetry` uses); a field the log omits stays null — never invented.
+    """
+    out = {k: None for k in _PROV_KEYS}
+    path = bench_paths(engine).get("request-log")
+    if not path:
+        return out
+    txt = _read_from(path, marks.get("request-log", 0))
+    rec = None
+    for line in txt.splitlines():
+        try:
+            r = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(r, dict):
+            continue
+        if int(r.get("completion_tokens") or 0) < 1 or not r.get("decode_tok_s"):
+            continue
+        rec = r
+    if not rec:
+        return out
+    out["paged_kv_quant_mode"] = rec.get("paged_kv_quant_mode")
+    out["peak_memory_bytes"] = rec.get("peak_memory_bytes")
+    out["finish_reason"] = (rec.get("finish_reason") or rec.get("finish_stop_origin")
+                            or rec.get("repetition_stop_reason") or rec.get("memory_stop"))
+    out["session_cache_hit"] = rec.get("session_cache_hit")
+    drafted = rec.get("drafted_tokens")
+    accepted = rec.get("accepted_drafts")
+    if isinstance(drafted, (int, float)) and drafted > 0 and isinstance(accepted, (int, float)):
+        out["mtp_acceptance"] = accepted / drafted
+    return out
+
+
+def _bench_json(engine: str, mid: str, ctx, rows: list[dict], provs: list[dict],
+                error: str | None, args) -> Path:
+    """Write one provenance JSON for this bench run; returns the path written."""
+    tps = [r["tps"] for r in rows if r.get("tps")]
+    ttft = [r["ttft_s"] for r in rows if r["ttft_s"] is not None]
+    prov = provs[-1] if provs else {k: None for k in _PROV_KEYS}
+    doc = {
+        "schema_version": 1,
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "engine": engine,
+        "served_model_id": mid,
+        "ctx": ctx,
+        "launch": read_state(engine),  # copied verbatim — cmd/model/ctx/port/…
+        "git": _git_provenance(_REPO_ROOT),
+        "args": {"runs": args.runs, "tokens": args.tokens, "max_tokens": args.max_tokens},
+        "rows": rows,
+        "median_decode_tok_s": round(statistics.median(tps), 3) if tps else None,
+        "median_ttft_s": round(statistics.median(ttft), 3) if ttft else None,
+        "provenance": prov,
+        "error": error,
+    }
+    path = _bench_json_path(getattr(args, "json_out", None))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def cmd_bench(args) -> int:
+    engine = engine_for(args.engine)
+    if not engine:
+        print(red(f"Unknown engine '{args.engine}'. Choose: {', '.join(ENGINES)}"))
+        return 2
+    if not healthy(engine):
+        print(red(f"{engine} is not up on :{ENGINES[engine]['port']} — start it first:"))
+        print(dim(f"  local-llm up {engine} {args.model or ''}".rstrip()))
+        return 1
+    live = served_models(engine)
+    ids = [str(m.get("id")) for m in live if m.get("id")]
+    if not ids:
+        print(red(f"{engine} is up but serves no model."))
+        return 1
+    if args.model:
+        q = args.model.lower()
+        hit = [i for i in ids if q in i.lower()]
+        if len(hit) != 1:
+            print(red(f"'{args.model}' matches {len(hit)} served model(s): {', '.join(ids)}"))
+            return 2
+        mid = hit[0]
+    elif len(ids) == 1:
+        mid = ids[0]
+    else:
+        print(red(f"{engine} serves {len(ids)} models — name one:"))
+        for i in ids:
+            print(dim(f"  {i}"))
+        return 2
+    meta = next((m for m in live if str(m.get("id")) == mid), {})
+    ctx = meta.get("context_length") or meta.get("max_model_len") or "?"
+    prompt_file = getattr(args, "prompt_file", None)
+    try:
+        prompt = (bench_prompt_from_file(prompt_file) if prompt_file
+                  else bench_prompt(args.tokens))
+    except OSError as e:
+        print(red(f"Cannot read prompt file: {e}"))
+        return 2
+    url = f"http://127.0.0.1:{ENGINES[engine]['port']}/v1/chat/completions"
+    payload = {"model": mid,
+               "messages": [{"role": "user", "content": prompt}],
+               "max_tokens": args.max_tokens, "temperature": 0, "stream": True}
+
+    print()
+    print(f"{bold('bench')}  {engine}  {dim(mid)}  {dim(f'ctx {ctx}')}")
+    label = f"file {prompt_file}" if prompt_file else f"prompt ~{args.tokens} tokens"
+    print(dim(f"  {label} · max_tokens {args.max_tokens} · "
+              f"{args.runs} run(s) · temperature 0"))
+    rows: list[dict] = []
+    provs: list[dict] = []
+    error: str | None = None
+    for run in range(1, args.runs + 1):
+        marks = bench_mark(engine)
+        client = bench_client(url, payload, args.timeout)
+        if client.get("error"):
+            print(red(f"  run {run} failed: {client['error']}"))
+            error = client["error"]
+            break
+        tel: dict = {}
+        for _ in range(10):
+            tel = bench_telemetry(engine, marks)
+            if tel:
+                break
+            time.sleep(0.5)
+        row = _bench_row(engine, mid, run, ctx, client, tel)
+        _bench_csv(row)
+        _bench_print(row)
+        rows.append(row)
+        provs.append(_bench_provenance(engine, marks))
+
+    tps = [r["tps"] for r in rows if r.get("tps")]
+    ttft = [r["ttft_s"] for r in rows if r.get("ttft_s") is not None]
+    if tps:
+        summary = f"  median decode {statistics.median(tps):.2f} t/s"
+        if ttft:
+            summary += f" · ttft {statistics.median(ttft):.1f}s"
+        print(dim(summary))
+    if any(r.get("cached_tokens") for r in rows):
+        print(dim("  cached_tokens > 0 means a warm prefix; run 1 should be cold for an A/B"))
+    print(dim(f"  appended {BENCH_CSV}"))
+
+    jpath = _bench_json(engine, mid, ctx, rows, provs, error, args)
+    if not error:
+        print(dim(f"  json {jpath}"))
+    return 1 if error else 0
 
 
 def cmd_up(args) -> int:
@@ -1643,6 +2110,7 @@ def main() -> int:
   local-llm up omlx
   local-llm down all
   local-llm sync                                      # after switching models
+  local-llm bench omlx qwen3-coder --runs 3            # prefill + decode, per engine
   opencode                                            # TUI, uses config model
   opencode run -m mtplx/mtplx-qwen38-27b-optimized-speed-fp16 "hello"
 
@@ -1687,6 +2155,19 @@ the app first (--keep-app / --force leave it open). One control surface.
     p.add_argument("--file", "-f", help="render: OpenUI Lang file (default: stdin)")
     p.add_argument("--out", "-o", help="render: HTML output path")
     p.set_defaults(func=cmd_openui)
+
+    p = sub.add_parser("bench", help="time prefill + decode on a running engine")
+    p.add_argument("engine", help="mtplx | rapid-mlx | omlx | mlx | lmstudio | ollama")
+    p.add_argument("model", nargs="?", help="served id or substring (default: the only one)")
+    p.add_argument("--runs", type=int, default=3, help="repetitions (default 3)")
+    p.add_argument("--max-tokens", type=int, default=64, help="decode length (default 64)")
+    p.add_argument("--tokens", type=int, default=8192, help="prompt size in tokens (default 8192)")
+    p.add_argument("--timeout", type=float, default=900, help="per-request timeout seconds")
+    p.add_argument("--json-out", dest="json_out", default=None,
+                   help="write a provenance JSON here (default: evals/results/<YYYY-MM-DD>.json)")
+    p.add_argument("--prompt-file", dest="prompt_file", default=None,
+                   help="use this text file instead of the synthetic prompt")
+    p.set_defaults(func=cmd_bench)
 
     p = sub.add_parser("logs", help="show an engine log")
     p.add_argument("engine")
