@@ -1,0 +1,1496 @@
+#!/usr/bin/env python3
+"""local-llm — one headless CLI for every local inference engine on this Mac.
+
+Engines and ports:
+    mtplx       8007    verified MTP packs (MLX only, one chat model per server)
+    rapid-mlx   8000    Nemotron 3.5 (dormant; no checkpoint cached)
+    omlx        8790    general MLX, multi-model LRU, headless
+    mlx         8080    stock mlx_lm.server (single model)
+    lmstudio    1234    LM Studio headless server (lms)
+    ollama      11434   GGUF (importable)
+
+Commands: list | up | down | status | sync | logs | doctor | env
+Everything is terminal-only; no GUI is ever opened.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+
+__version__ = "1.0.0"
+HOME = Path.home()
+STATE = HOME / ".local/state/local-llm"
+LOGS = STATE / "logs"
+SHARE = HOME / ".local/share/local-llm"
+OMLX_LINKS = SHARE / "omlx-models"
+CONFIG = HOME / ".config/opencode/opencode.json"
+CONFIG_BAK = HOME / ".config/opencode/opencode.json.bak"
+
+ENGINES = {
+    "mtplx": {
+        "port": 8007,
+        "label": "MTPLX",
+        "aliases": ["mtplx", "mtp"],
+    },
+    "rapid-mlx": {
+        "port": 8000,
+        "label": "Rapid-MLX",
+        "aliases": ["rapid", "rapidmlx", "rapid-mlx", "nemotron"],
+    },
+    "omlx": {"port": 8790, "label": "oMLX", "aliases": ["omlx"]},
+    "mlx": {"port": 8080, "label": "MLX-LM", "aliases": ["mlx", "mlx-lm"]},
+    "lmstudio": {"port": 1234, "label": "LM Studio", "aliases": ["lmstudio", "lms"]},
+    "ollama": {"port": 11434, "label": "Ollama", "aliases": ["ollama"]},
+}
+MANAGED = set(ENGINES)
+PROVIDER_PACKAGE = "@opencode/ai/providers/openai-compatible"
+DEFAULT_OUTPUT = 16384
+DEFAULT_CTX = int(os.environ.get("LOCAL_LLM_CTX", "65536"))
+# MTPLX advertises the pack's absolute window (Inkling: 753,664). On a 64 GB Mac
+# that is not a working length, so advertise the same 262,144 every other local
+# model uses: it is what conversations can actually reach here.
+MTPLX_MAX_CTX = 262144
+
+MODEL_ROOTS = [
+    ("mtplx", HOME / ".mtplx/models"),
+    ("lmstudio", HOME / ".lmstudio/models"),
+    ("mlx-serve", HOME / ".mlx-serve/models"),
+    ("hf", HOME / ".cache/huggingface/hub"),
+    ("rapid-mlx", HOME / ".rapid-mlx/models"),
+]
+
+
+# ---------------------------------------------------------------- utilities
+def color(s: str, code: str) -> str:
+    if not sys.stdout.isatty() or os.environ.get("NO_COLOR"):
+        return s
+    return f"\033[{code}m{s}\033[0m"
+
+
+def bold(s: str) -> str:
+    return color(s, "1")
+
+
+def dim(s: str) -> str:
+    return color(s, "2")
+
+
+def green(s: str) -> str:
+    return color(s, "32")
+
+
+def yellow(s: str) -> str:
+    return color(s, "33")
+
+
+def red(s: str) -> str:
+    return color(s, "31")
+
+
+def human(n: int) -> str:
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.1f}{unit}" if unit != "B" else f"{int(n)}B"
+        n /= 1024.0
+    return f"{n:.1f}TB"
+
+
+def run(cmd: list[str], timeout: int = 30, check: bool = False) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=check,
+    )
+
+
+def have(binary: str) -> str | None:
+    return shutil.which(binary)
+
+
+def mtplx_bin() -> str | None:
+    """The mtplx CLI: PATH first, then the app's launcher (~/.mtplx/bin)."""
+    found = have("mtplx")
+    if found:
+        return found
+    local = HOME / ".mtplx/bin/mtplx"
+    return str(local) if local.is_file() else None
+
+
+def _mtplx_served_id(name: str) -> str:
+    """The OpenAI id a pack is served under: mtplx-<catalog slug>.
+
+    MTPLX derives it from the pack name (org prefix dropped, the MTPLX brand
+    dropped, dots removed). We pass the same value as --model-id so the config
+    id and the live /v1/models id can never drift apart.
+    """
+    s = re.sub(r"(?i)^youssofal[-_/]+", "", name)
+    s = re.sub(r"(?i)mtplx", "", s).lower().replace(".", "")
+    s = re.sub(r"[^a-z0-9]+", "-", s).strip("-")
+    return f"mtplx-{s}"
+
+
+def _mtplx_pack(path: Path) -> bool:
+    """A verified MTPLX pack: draft head + signed runtime contract."""
+    return (path / "mtplx_runtime.json").is_file() or (path / "mtp.safetensors").is_file()
+
+
+def engine_for(arg: str) -> str | None:
+    a = (arg or "").strip().lower()
+    for name, meta in ENGINES.items():
+        if a == name or a in meta["aliases"]:
+            return name
+    return None
+
+
+def http_json(url: str, timeout: float = 1.5):
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+    except Exception:
+        return None
+
+
+def healthy(engine: str, timeout: float = 1.5) -> bool:
+    data = http_json(f"http://127.0.0.1:{ENGINES[engine]['port']}/v1/models", timeout)
+    return isinstance(data, dict) and isinstance(data.get("data"), list)
+
+
+def served_models(engine: str) -> list[dict]:
+    data = http_json(f"http://127.0.0.1:{ENGINES[engine]['port']}/v1/models")
+    if not data:
+        return []
+    return list(data.get("data") or [])
+
+
+def pid_file(engine: str) -> Path:
+    return STATE / f"{engine}.json"
+
+
+def read_state(engine: str) -> dict | None:
+    p = pid_file(engine)
+    try:
+        st = json.loads(p.read_text())
+    except Exception:
+        return None
+    pid = st.get("pid")
+    if not pid:
+        return None
+    try:
+        os.kill(int(pid), 0)
+    except (OSError, ValueError):
+        try:
+            p.unlink()
+        except OSError:
+            pass
+        return None
+    return st
+
+
+def write_state(engine: str, **kw) -> None:
+    STATE.mkdir(parents=True, exist_ok=True)
+    st = dict(kw)
+    st["engine"] = engine
+    st["port"] = ENGINES[engine]["port"]
+    pid_file(engine).write_text(json.dumps(st, indent=2) + "\n")
+
+
+def clear_state(engine: str) -> None:
+    try:
+        pid_file(engine).unlink()
+    except OSError:
+        pass
+
+
+def port_owner(port: int) -> str | None:
+    try:
+        out = run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN"], timeout=5).stdout
+    except Exception:
+        return None
+    lines = [l for l in out.splitlines()[1:] if l.strip()]
+    if not lines:
+        return None
+    return " ".join(lines[0].split()[:2])
+
+
+# ---------------------------------------------------------------- inventory
+@dataclass
+class Model:
+    repo: str                 # e.g. mlx-community/Qwen3.6-35B-A3B-mxfp4
+    name: str                 # basename, used as served id
+    path: str                 # absolute path (dir or .gguf file)
+    source: str               # lmstudio | hf | mlx-serve | rapid-mlx
+    fmt: str = "mlx"          # mlx | gguf
+    size: int = 0
+    ctx: int | None = None
+    arch: str = ""
+    vision: bool = False
+    engine: str = "omlx"
+    also: list[str] = field(default_factory=list)
+
+    @property
+    def kind(self) -> str:
+        return f"{self.source}"
+
+
+def _dir_size(p: Path) -> int:
+    total = 0
+    try:
+        for root, _dirs, files in os.walk(p):
+            for f in files:
+                try:
+                    total += os.stat(os.path.join(root, f)).st_size
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
+def _read_cfg(path: Path) -> dict:
+    try:
+        return json.loads((path / "config.json").read_text())
+    except Exception:
+        return {}
+
+
+def _ctx_from_cfg(cfg: dict) -> int | None:
+    for holder in (cfg, cfg.get("text_config") or {}, cfg.get("llm_config") or {}):
+        if not isinstance(holder, dict):
+            continue
+        for key in ("max_position_embeddings", "max_seq_len", "model_max_length", "n_positions"):
+            v = holder.get(key)
+            if isinstance(v, int) and v > 0:
+                return v
+    return None
+
+
+def _arch_from_cfg(cfg: dict) -> str:
+    archs = cfg.get("architectures") or []
+    if isinstance(archs, list) and archs:
+        return str(archs[0])
+    return str(cfg.get("model_type") or "")
+
+
+def _classify(m: Model) -> None:
+    # Route by root or architecture, never by model name: anything the owner
+    # places under ~/.rapid-mlx/models belongs to rapid-mlx, and nemotron_h
+    # layouts genuinely cannot load anywhere else.
+    if m.source == "rapid-mlx" or "nemotron_h" in m.arch.lower():
+        m.engine = "rapid-mlx"
+        m.also = []
+        return
+    if m.fmt == "mlx" and _mtplx_pack(Path(m.path)):
+        # only MTPLX can run MTP packs: never hand these to omlx/mlx/LM Studio
+        m.engine = "mtplx"
+        m.also = []
+        if not m.ctx or m.ctx > MTPLX_MAX_CTX:
+            m.ctx = MTPLX_MAX_CTX
+        return
+    m.engine = "omlx"
+    # every MLX model can also be loaded by LM Studio; GGUF by both LM Studio and Ollama
+    m.also = ["lmstudio"] if m.fmt == "mlx" else ["lmstudio", "ollama"]
+
+
+def _mlx_model(org_dir: Path | None, repo_dir: Path, source: str) -> Model | None:
+    cfg_path = repo_dir / "config.json"
+    if not cfg_path.is_file():
+        return None
+    # GGUF-only repositories ship a config.json too, but no safetensors weights.
+    if not (any(repo_dir.glob("*.safetensors")) or any(repo_dir.glob("*.bin"))):
+        return None
+    cfg = _read_cfg(repo_dir)
+    name = repo_dir.name
+    if org_dir is None:
+        # flat <Org>--<Repo> pack living directly under a model root
+        repo = name.replace("--", "/", 1)
+    else:
+        repo = f"{org_dir.name}/{name}"
+    m = Model(
+        repo=repo,
+        name=name,
+        path=str(repo_dir),
+        source=source,
+        fmt="mlx",
+        size=_dir_size(repo_dir),
+        ctx=_ctx_from_cfg(cfg),
+        arch=_arch_from_cfg(cfg),
+        vision=("vision_config" in cfg) or ("vl" in name.lower()),
+    )
+    _classify(m)
+    return m
+
+
+def _gguf_models(org_dir: Path, repo_dir: Path, source: str) -> list[Model]:
+    """Main GGUF weights only; mmproj-* files are vision projectors, not models."""
+    cfg = _read_cfg(repo_dir)
+    arch = _arch_from_cfg(cfg) or "gguf"
+    ctx = _ctx_from_cfg(cfg)
+    out: list[Model] = []
+    for g in sorted(repo_dir.rglob("*.gguf")):
+        if g.name.lower().startswith("mmproj"):
+            continue
+        try:
+            size = g.stat().st_size
+        except OSError:
+            continue
+        m = Model(repo=f"{org_dir.name}/{repo_dir.name}", name=g.stem, path=str(g),
+                  source=source, fmt="gguf", size=size, ctx=ctx, arch=arch,
+                  vision=("vision_config" in cfg) or bool(list(repo_dir.glob("mmproj*"))))
+        _classify(m)
+        out.append(m)
+    return out
+
+
+def scan_models() -> list[Model]:
+    found: list[Model] = []
+    seen: set[str] = set()
+
+    def add(m: Model | None):
+        if not m:
+            return
+        key = os.path.realpath(m.path)
+        if key in seen:
+            return
+        seen.add(key)
+        found.append(m)
+
+    for source, root in MODEL_ROOTS:
+        if not root.is_dir():
+            continue
+        if source == "hf":
+            for d in sorted(root.iterdir()):
+                if not d.is_dir() or not d.name.startswith("models--"):
+                    continue
+                parts = d.name[len("models--"):].split("--")
+                org, name = parts[0], "--".join(parts[1:]) if len(parts) > 1 else ""
+                snaps = d / "snapshots"
+                snap = None
+                if snaps.is_dir():
+                    cands = sorted([s for s in snaps.iterdir() if s.is_dir()],
+                                   key=lambda p: p.stat().st_mtime, reverse=True)
+                    snap = next((s for s in cands if (s / "config.json").is_file()), None)
+                if not snap:
+                    continue
+                cfg = _read_cfg(snap)
+                m = Model(repo=f"{org}/{name}", name=name, path=str(snap), source="hf",
+                          fmt="mlx", size=_dir_size(snap), ctx=_ctx_from_cfg(cfg),
+                          arch=_arch_from_cfg(cfg),
+                          vision=("vision_config" in cfg) or ("vl" in name.lower()))
+                _classify(m)
+                add(m)
+            continue
+
+        # org/repo layout (LM Studio, mlx-serve, rapid-mlx managed)
+        for org_dir in sorted([p for p in root.iterdir() if p.is_dir()]):
+            subdirs = [p for p in org_dir.iterdir() if p.is_dir()]
+            has_model_here = (org_dir / "config.json").is_file()
+            if has_model_here:
+                add(_mlx_model(None, org_dir, source))
+                continue
+            for repo_dir in sorted(subdirs):
+                ggufs = _gguf_models(org_dir, repo_dir, source)
+                if ggufs:
+                    for m in ggufs:
+                        add(m)
+                    continue
+                m = _mlx_model(org_dir, repo_dir, source)
+                if m:
+                    add(m)
+    for m in found:
+        if not m.arch:
+            m.arch = "unknown"
+        if m.engine not in MANAGED:
+            m.engine = "omlx"
+        m.also = [e for e in m.also if e != m.engine]
+    return found
+
+
+def default_model(models: list[Model], engine: str) -> Model | None:
+    cands = [m for m in models if m.engine == engine and m.fmt == "mlx"]
+    if not cands:
+        return None
+    if engine == "rapid-mlx":
+        def rank(m: Model):
+            n = m.name.lower()
+            if "bolt" in n and "e4b" not in n:
+                return 0
+            if "super" in n:
+                return 2
+            return 1
+        return sorted(cands, key=lambda m: (rank(m), -m.size))[0]
+    if engine == "mtplx":
+        # Optimized > Bare, then the bigger pack: Qwen 3.8 27B (coding) wins
+        # over Inkling Mini (web/agents), which stays one `up` away.
+        def mrank(m: Model):
+            n = m.name.lower()
+            tier = 0 if "optimized" in n else 1 if "bare" in n else 2
+            return (tier, -m.size)
+        return sorted(cands, key=mrank)[0]
+    # general engines: prefer the smallest capable model that still has a real window
+    small = [m for m in cands if 3_000_000_000 <= m.size <= 25_000_000_000]
+    pool = small or cands
+    return sorted(pool, key=lambda m: m.size)[0]
+
+
+def find_model(models: list[Model], engine: str, query: str) -> Model | None:
+    """Resolve a user-supplied model name/path/alias to an inventory entry.
+
+    Models the requested engine actually owns win over everything else, so
+    `up mtplx qwen` cannot land on a GGUF Qwen that MTPLX refuses.
+    """
+    q = query.strip()
+    ql = q.lower()
+    exp = os.path.expanduser(q)
+    qn = re.sub(r"[^a-z0-9]+", "", ql)
+    own = [m for m in models if m.engine == engine]
+    rest = [m for m in models if m.engine != engine]
+
+    for group in (own, rest):
+        for m in group:
+            if os.path.realpath(exp) == os.path.realpath(m.path):
+                return m
+        for m in group:
+            if ql in (m.name.lower(), m.repo.lower()):
+                return m
+        for m in group:
+            if ql == os.path.basename(m.path).lower():
+                return m
+        for m in group:
+            hay = re.sub(r"[^a-z0-9]+", "", (m.name + " " + m.repo).lower())
+            if qn and qn in hay:
+                return m
+        for m in group:
+            if ql in m.name.lower() or ql in m.repo.lower():
+                return m
+    return None
+
+
+# ---------------------------------------------------------------- process control
+def ensure_dirs() -> None:
+    STATE.mkdir(parents=True, exist_ok=True)
+    LOGS.mkdir(parents=True, exist_ok=True)
+    SHARE.mkdir(parents=True, exist_ok=True)
+
+
+def tail(path: Path, n: int = 25) -> str:
+    try:
+        lines = path.read_text(errors="replace").splitlines()
+    except OSError:
+        return ""
+    return "\n".join(lines[-n:])
+
+
+def spawn(engine: str, cmd: list[str], model: str | None = None,
+          ctx: int | None = None, env_extra: dict | None = None,
+          wait: int = 180) -> bool:
+    if healthy(engine):
+        print(yellow(f"{engine}: already listening on :{ENGINES[engine]['port']}"))
+        return True
+
+    owner = port_owner(ENGINES[engine]["port"])
+    if owner:
+        print(red(f"{engine}: port {ENGINES[engine]['port']} is already in use by {owner}"))
+        return False
+
+    ensure_dirs()
+    log = LOGS / f"{engine}.log"
+    env = os.environ.copy()
+    env.update(env_extra or {})
+    env.setdefault("PYTHONUNBUFFERED", "1")
+    with open(log, "ab") as fh:
+        fh.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} {' '.join(cmd)}\n".encode())
+        fh.flush()
+        proc = subprocess.Popen(
+            cmd,
+            stdout=fh,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            env=env,
+            start_new_session=True,
+            cwd=str(HOME),
+        )
+    write_state(engine, pid=proc.pid, cmd=cmd, model=model, ctx=ctx,
+                log=str(log), started=time.strftime("%Y-%m-%dT%H:%M:%S"))
+    print(f"{engine}: started pid {proc.pid} on http://127.0.0.1:{ENGINES[engine]['port']}")
+    print(dim(f"  log: {log}"))
+
+    deadline = time.time() + wait
+    last = time.time()
+    while time.time() < deadline:
+        code = proc.poll()
+        if code is not None:
+            clear_state(engine)
+            print(red(f"{engine}: exited with code {code}"))
+            t = tail(log, 30)
+            if t:
+                print(dim(t))
+            return False
+        if healthy(engine, timeout=1.0):
+            print(green(f"{engine}: ready  http://127.0.0.1:{ENGINES[engine]['port']}/v1/models"))
+            return True
+        if time.time() - last > 15:
+            last = time.time()
+            print(dim(f"  …loading {engine} (pid {proc.pid})"))
+        time.sleep(1.0)
+
+    print(yellow(f"{engine}: still loading after {wait}s — it may finish later."))
+    print(dim(f"  follow: local-llm logs {engine} -f"))
+    return False
+
+
+def mtplx_health() -> dict:
+    data = http_json(f"http://127.0.0.1:{ENGINES['mtplx']['port']}/health")
+    return data if isinstance(data, dict) else {}
+
+
+def mtplx_app_pid() -> int | None:
+    r = run(["pgrep", "-x", "MTPLXApp"], timeout=5)
+    if r.returncode != 0:
+        return None
+    for line in r.stdout.split():
+        if line.isdigit():
+            return int(line)
+    return None
+
+
+def mtplx_app_running() -> bool:
+    return mtplx_app_pid() is not None
+
+
+def mtplx_app_owned() -> bool:
+    """True when the live server is watched by a running MTPLX.app.
+
+    MTPLX marks its own daemons with a launch id in /health startup; the CLI
+    uses exactly that signal (mtplx.daemon_client.RunningDaemon.owned_by_app).
+    app_parent_pid is not it: it stays null even for app-launched servers.
+    The pid check matters because a quit app can leave its daemon behind.
+    """
+    startup = mtplx_health().get("startup") or {}
+    return bool(startup.get("launch_id")) and mtplx_app_running()
+
+
+def quit_mtplx_app(quiet: bool = False) -> bool:
+    """Quit MTPLX.app so the CLI is the only control surface.
+
+    Only the app is closed. A server that is already running is left alone:
+    an app-watched daemon dies with its app, and a headless one keeps
+    serving. `down` decides whether a server stops, not this.
+    """
+    pid = mtplx_app_pid()
+    if pid is None:
+        return True
+    if not quiet:
+        print(f"mtplx: closing MTPLX.app (pid {pid}) — it only mirrors the daemon it started")
+    # quit by bundle id: the display name differs between builds
+    run(["osascript", "-e", 'tell application id "com.youssofal.mtplx" to quit'], timeout=30)
+    deadline = time.time() + 25
+    while time.time() < deadline:
+        if mtplx_app_pid() is None:
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def stop_engine(engine: str, quiet: bool = False, force: bool = False) -> bool:
+    stopped = False
+    if engine == "mtplx" and mtplx_app_running():
+        if force:
+            print(yellow("mtplx: leaving MTPLX.app open — it will report this stop as a crash"))
+        elif not quit_mtplx_app(quiet=quiet):
+            print(red("mtplx: MTPLX.app would not quit — stop the server in the app instead"))
+            return False
+    st = read_state(engine)
+    if st:
+        pid = int(st["pid"])
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except OSError:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        deadline = time.time() + 8
+        while time.time() < deadline:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                break
+            time.sleep(0.2)
+        else:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        clear_state(engine)
+        stopped = True
+        if not quiet:
+            print(f"{engine}: stopped pid {pid}")
+
+    if engine == "lmstudio":
+        if have("lms"):
+            run(["lms", "unload", "--all"], timeout=30)
+            r = run(["lms", "server", "stop"], timeout=30)
+            if r.returncode == 0:
+                stopped = True
+                if not quiet:
+                    print("lmstudio: server stopped, models unloaded")
+    elif engine == "mtplx" and healthy("mtplx"):
+        # state pid and live pid can drift (the wrapper execs into the server);
+        # mtplx's own stop is the graceful path and flushes the session bank
+        port = ENGINES["mtplx"]["port"]
+        binary = mtplx_bin()
+        if binary and run([binary, "stop", "--port", str(port)], timeout=120).returncode == 0:
+            clear_state(engine)
+            stopped = True
+            if not quiet:
+                print(f"mtplx: server stopped on :{port}")
+    elif engine == "ollama":
+        # only stop a server we started; never kill someone else's daemon
+        if not st and healthy("ollama"):
+            if not quiet:
+                print(dim("ollama: daemon not started by local-llm; leaving it running"))
+
+    if not stopped and not quiet:
+        if healthy(engine):
+            print(yellow(f"{engine}: still answering on :{ENGINES[engine]['port']} (not started by local-llm)"))
+        else:
+            print(dim(f"{engine}: not running"))
+    return stopped
+
+
+# ---------------------------------------------------------------- engines
+def up_mtplx(models: list[Model], query: str | None, ctx: int | None,
+             keep_app: bool = False) -> int:
+    binary = mtplx_bin()
+    if not binary:
+        print(red("mtplx CLI not found. Install MTPLX.app, or: brew install youssofal/mtplx/mtplx"))
+        return 1
+    model = find_model(models, "mtplx", query) if query else default_model(models, "mtplx")
+    if not model:
+        print(red("No MTPLX pack cached (a pack needs mtp.safetensors + mtplx_runtime.json)."))
+        print(dim("  pull one: mtplx pull Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed-FP16"))
+        return 1
+    if model.engine != "mtplx":
+        print(red(f"{model.repo} is not an MTPLX pack — MTPLX serves verified MTP packs only, never GGUF."))
+        if model.fmt == "mlx":
+            print(dim(f"  use: local-llm up omlx {model.name}"))
+        return 1
+
+    port = ENGINES["mtplx"]["port"]
+    sid = _mtplx_served_id(model.name)
+
+    # The app's badge only reflects the daemon it launched: a healthy headless
+    # server still reads as "Stopped" there. One control surface at a time.
+    if mtplx_app_running():
+        if keep_app and not healthy("mtplx"):
+            print(red("mtplx: MTPLX.app is open and owns :8007 — it shows a headless server as down"))
+            print(dim("  press Play in the app, or drop --keep-app so local-llm can take the port"))
+            return 1
+        if keep_app:
+            print(yellow("mtplx: leaving MTPLX.app open — it will show this server as 'Stopped'"))
+        elif not quit_mtplx_app():
+            print(red("mtplx: MTPLX.app would not quit — start the model in the app instead"))
+            return 1
+
+    owner = "MTPLX.app" if mtplx_app_owned() else "local-llm (headless)"
+
+    if healthy("mtplx"):
+        live = [str(m.get("id")) for m in served_models("mtplx") if m.get("id")]
+        live_path = str(mtplx_health().get("model_path") or "")
+        same = (sid in live or
+                (live_path and os.path.realpath(live_path) == os.path.realpath(model.path)))
+        print(yellow(f"mtplx: already serving on :{port} — {', '.join(live)} — owned by {owner}"))
+        if not query or same:
+            print(dim(f"  attached; nothing to start. Switch with: local-llm down mtplx && "
+                      f"local-llm up mtplx {model.name}"))
+            return 0
+        if keep_app:
+            print(red("mtplx: that is a different model, and MTPLX.app is holding the port"))
+            print(dim("  press Stop in the app (or drop --keep-app) and retry"))
+            return 1
+        # an explicit request for a different pack: one chat model per server
+        print(dim(f"  switching {', '.join(live)} → {sid}"))
+        run([binary, "stop", "--port", str(port)], timeout=120)
+        deadline = time.time() + 20
+        while time.time() < deadline and (healthy("mtplx", timeout=1.0) or port_owner(port)):
+            time.sleep(0.5)
+
+    ctx = min(int(ctx or model.ctx or MTPLX_MAX_CTX), MTPLX_MAX_CTX)
+    cmd = [binary, "serve", "--model", model.path, "--model-id", sid,
+           "--host", "127.0.0.1", "--port", str(port)]
+    print(dim(f"  model: {model.repo} ({model.arch}, {human(model.size)})  id={sid}  ctx={ctx}"))
+    # first load of a 20 GB pack on an M1 Max is slow: give it ten minutes
+    return 0 if spawn("mtplx", cmd, model=sid, ctx=ctx, wait=600) else 1
+
+
+def up_rapid_mlx(models: list[Model], query: str | None, ctx: int | None) -> int:
+    rapid = have("rapid-mlx")
+    if not rapid:
+        print(red("rapid-mlx not installed. Run: curl -fsSL https://rapidmlx.com/install.sh | bash"))
+        return 1
+    model = find_model(models, "rapid-mlx", query) if query else default_model(models, "rapid-mlx")
+    if not model:
+        print(red("No rapid-mlx/NVIDIA-Nemotron checkpoint found in the local caches."))
+        print(dim("  pull one: rapid-mlx pull nemotron-3.5-bolt-e4b"))
+        return 1
+    if model.engine != "rapid-mlx":
+        print(yellow(f"'{model.repo}' is not a Nemotron checkpoint; routing it to omlx instead."))
+        return up_omlx(models, query, None)
+
+    ctx = ctx or DEFAULT_CTX
+    cmd = [
+        rapid, "serve", model.path,
+        "--port", str(ENGINES["rapid-mlx"]["port"]),
+        "--host", "127.0.0.1",
+        "--served-model-name", model.name,
+        "--context-length", str(ctx),
+        "--yes",
+    ]
+    print(dim(f"  model: {model.repo} ({model.arch}, {human(model.size)})  ctx={ctx}"))
+    return 0 if spawn("rapid-mlx", cmd, model=model.name, ctx=ctx, wait=300) else 1
+
+
+def _sync_omlx_links(models: list[Model]) -> None:
+    OMLX_LINKS.mkdir(parents=True, exist_ok=True)
+    wanted: dict[str, str] = {}
+    for m in models:
+        if m.engine in ("rapid-mlx", "mtplx") or m.fmt != "mlx":
+            continue
+        link = m.name
+        if link in wanted and os.path.realpath(wanted[link]) != os.path.realpath(m.path):
+            link = m.repo.replace("/", "__")
+        wanted[link] = m.path
+    for existing in OMLX_LINKS.iterdir():
+        if existing.name not in wanted:
+            try:
+                existing.unlink()
+            except OSError:
+                pass
+    for link, target in wanted.items():
+        dest = OMLX_LINKS / link
+        if dest.is_symlink() and os.path.realpath(dest) == os.path.realpath(target):
+            continue
+        try:
+            if dest.is_symlink() or dest.exists():
+                dest.unlink()
+            dest.symlink_to(target)
+        except OSError:
+            pass
+
+
+def up_omlx(models: list[Model], query: str | None, ctx: int | None) -> int:
+    if not have("omlx"):
+        print(red("omlx not installed. Run: uv tool install omlx"))
+        return 1
+    _sync_omlx_links(models)
+    cmd = [have("omlx"), "serve", "--headless", "--host", "127.0.0.1",
+           "--port", str(ENGINES["omlx"]["port"]), "--model-dir", str(OMLX_LINKS),
+           "--no-hf-cache"]
+    if query:
+        m = find_model(models, "omlx", query)
+        if not m:
+            print(red(f"No cached MLX model matches '{query}'."))
+            return 1
+        print(dim(f"  serving all non-Nemotron MLX models; requested default: {m.name}"))
+    return 0 if spawn("omlx", cmd, model=query, ctx=ctx, wait=120) else 1
+
+
+def up_mlx(models: list[Model], query: str | None, ctx: int | None) -> int:
+    binary = have("mlx_lm.server") or have("mlx-lm.server")
+    if not binary:
+        print(red("mlx_lm.server not installed. Run: uv tool install mlx-lm"))
+        return 1
+    if query:
+        model = find_model(models, "mlx", query)
+    else:
+        model = default_model(models, "mlx") or default_model(models, "omlx")
+    if not model:
+        print(red("No MLX model found to serve."))
+        return 1
+    if model.engine == "rapid-mlx":
+        print(red(f"{model.repo} is a Nemotron checkpoint — stock mlx_lm cannot load nemotron_h_puzzle."))
+        print(dim(f"  use: local-llm up rapid-mlx {model.name}"))
+        return 1
+    if model.fmt != "mlx":
+        print(red("mlx_lm.server only loads MLX safetensors directories, not GGUF."))
+        return 1
+    cmd = [binary, "--model", model.path, "--host", "127.0.0.1",
+           "--port", str(ENGINES["mlx"]["port"]), "--max-tokens", str(DEFAULT_OUTPUT)]
+    print(dim(f"  model: {model.repo} ({human(model.size)})"))
+    return 0 if spawn("mlx", cmd, model=model.name, ctx=ctx, wait=180) else 1
+
+
+def _lms_key(path: str) -> str | None:
+    if not have("lms"):
+        return None
+    try:
+        r = run(["lms", "ls", "--json"], timeout=60)
+        items = json.loads(r.stdout[r.stdout.find("["):])
+    except Exception:
+        return None
+    rp = os.path.realpath(path)
+    for it in items:
+        if isinstance(it, dict) and it.get("path"):
+            if os.path.realpath(str(HOME / ".lmstudio/models" / it["path"])) == rp:
+                return it.get("modelKey")
+    return None
+
+
+def up_lmstudio(models: list[Model], query: str | None, ctx: int | None) -> int:
+    if not have("lms"):
+        print(red("lms not found (LM Studio CLI). Install LM Studio or add ~/.lmstudio/bin to PATH."))
+        return 1
+    ctx = ctx or DEFAULT_CTX
+    model = None
+    if query:
+        model = find_model(models, "lmstudio", query)
+        if model and model.engine == "rapid-mlx":
+            print(red("Nemotron checkpoints are routed strictly to rapid-mlx. Use: local-llm up rapid-mlx"))
+            return 1
+        if not model:
+            print(red(f"No cached model matches '{query}'."))
+            return 1
+    port = ENGINES["lmstudio"]["port"]
+    if not healthy("lmstudio"):
+        r = run(["lms", "server", "start", "--port", str(port), "--bind", "127.0.0.1"], timeout=120)
+        if r.returncode != 0:
+            print(red("lms server start failed"))
+            print(dim((r.stdout + r.stderr).strip()[-1500:]))
+            return 1
+        for _ in range(60):
+            if healthy("lmstudio"):
+                break
+            time.sleep(0.5)
+        write_state("lmstudio", pid=None, cmd=["lms", "server", "start"],
+                    model=None, ctx=ctx, log="")
+        print(green(f"lmstudio: server ready on http://127.0.0.1:{port}"))
+    else:
+        print(yellow(f"lmstudio: already listening on :{port}"))
+    if model:
+        key = _lms_key(model.path) or model.name
+        print(dim(f"  loading {key} ctx={ctx}"))
+        r = run(["lms", "load", key, "--context-length", str(ctx), "--gpu", "max", "-y"], timeout=600)
+        if r.returncode != 0:
+            print(red("lms load failed"))
+            print(dim((r.stdout + r.stderr).strip()[-1500:]))
+            return 1
+        print(green(f"lmstudio: loaded {key} (ctx {ctx})"))
+        st = read_state("lmstudio") or {}
+        st.update(model=key, ctx=ctx, log=str(LOGS / "lmstudio.log"))
+        write_state("lmstudio", **{k: v for k, v in st.items() if k not in ("engine", "port")})
+    return 0
+
+
+def up_ollama(models: list[Model], query: str | None, ctx: int | None) -> int:
+    if not have("ollama"):
+        print(red("ollama not installed. Run: brew install ollama"))
+        return 1
+    port = ENGINES["ollama"]["port"]
+    if not healthy("ollama"):
+        cmd = [have("ollama"), "serve"]
+        ok = spawn("ollama", cmd, env_extra={"OLLAMA_HOST": f"127.0.0.1:{port}"}, wait=60)
+        if not ok:
+            return 1
+    else:
+        print(yellow(f"ollama: already listening on :{port}"))
+    if query:
+        model = find_model(models, "ollama", query)
+        if not model:
+            print(dim("  no cached model matched; ollama is serving existing manifests only"))
+            return 0
+        if model.fmt == "gguf":
+            name = model.name.lower()
+            modelfile = f"FROM {model.path}\n"
+            r = subprocess.run([have("ollama"), "create", name, "-f", "-"],
+                               input=modelfile, capture_output=True, text=True, timeout=1800)
+            if r.returncode != 0:
+                print(red(f"ollama create {name} failed"))
+                print(dim((r.stdout + r.stderr).strip()[-1200:]))
+                return 1
+            print(green(f"ollama: imported {name}"))
+    return 0
+
+
+UP = {
+    "mtplx": up_mtplx,
+    "rapid-mlx": up_rapid_mlx,
+    "omlx": up_omlx,
+    "mlx": up_mlx,
+    "lmstudio": up_lmstudio,
+    "ollama": up_ollama,
+}
+
+
+# ---------------------------------------------------------------- opencode sync
+def _lms_map() -> dict[str, str]:
+    """realpath(model dir) -> LM Studio modelKey, from `lms ls --json`."""
+    if not have("lms"):
+        return {}
+    try:
+        r = run(["lms", "ls", "--json"], timeout=60)
+        blob = r.stdout[r.stdout.find("["):]
+        items = json.loads(blob)
+    except Exception:
+        return {}
+    root = HOME / ".lmstudio/models"
+    out: dict[str, str] = {}
+    for it in items:
+        if not isinstance(it, dict) or not it.get("path") or not it.get("modelKey"):
+            continue
+        out[os.path.realpath(str(root / it["path"]))] = str(it["modelKey"])
+    return out
+
+
+def _provider_models(models: list[Model], engine: str, live: list[dict]) -> dict:
+    out: dict = {}
+    live_ids = [str(m.get("id")) for m in live if m.get("id")]
+    pool: list[Model] = [m for m in models if m.engine == engine]
+    if engine in ("omlx", "mlx"):
+        pool = [m for m in models
+                if m.fmt == "mlx" and m.engine not in ("rapid-mlx", "mtplx")]
+    elif engine == "lmstudio":
+        pool = [m for m in models
+                if m.source == "lmstudio" and m.engine not in ("rapid-mlx", "mtplx")]
+    elif engine == "ollama":
+        pool = []
+
+    if engine == "mtplx":
+        # One chat model per server. While it runs, the live registry is the
+        # truth; while it is down, advertise the cached packs it can start.
+        if live:
+            for item in live:
+                mid = str(item.get("id") or "")
+                if not mid:
+                    continue
+                raw = item.get("max_model_len") or item.get("context_length") or MTPLX_MAX_CTX
+                out[mid] = {
+                    "name": mid,
+                    "limit": {"context": min(int(raw), MTPLX_MAX_CTX), "output": DEFAULT_OUTPUT},
+                    "capabilities": {
+                        "tools": True,
+                        "input": list((item.get("modalities") or {}).get("input") or ["text"]),
+                        "output": ["text"],
+                    },
+                }
+            return out
+        for m in pool:
+            sid = _mtplx_served_id(m.name)
+            out[sid] = {
+                "name": sid,
+                "limit": {"context": min(int(m.ctx or MTPLX_MAX_CTX), MTPLX_MAX_CTX),
+                          "output": DEFAULT_OUTPUT},
+                "capabilities": {
+                    "tools": True,
+                    "input": ["text", "image"] if m.vision else ["text"],
+                    "output": ["text"],
+                },
+            }
+        return out
+
+    lms = _lms_map() if engine == "lmstudio" else {}
+
+    # Single-model servers report their own id (mlx: the model path, lmstudio:
+    # its modelKey). Trust the live registry so requests never miss.
+    if engine in ("mlx", "lmstudio", "ollama") and live_ids:
+        by_path = {os.path.realpath(m.path): m for m in models}
+        for mid in live_ids:
+            if engine == "lmstudio" and "nemotron" in mid.lower():
+                continue  # Nemotron stays exclusive to rapid-mlx
+            m = by_path.get(os.path.realpath(mid)) if os.path.isabs(mid) else None
+            ctx = (m.ctx if m and m.ctx else DEFAULT_CTX)
+            out[mid] = {
+                "name": m.name if m else mid,
+                "limit": {"context": int(ctx), "output": DEFAULT_OUTPUT},
+                "capabilities": {
+                    "tools": True,
+                    "input": ["text", "image"] if (m and m.vision) else ["text"],
+                    "output": ["text"],
+                },
+            }
+        return out
+
+    for m in pool:
+        name = lms.get(os.path.realpath(m.path)) or m.name
+        ctx = m.ctx or DEFAULT_CTX
+        if engine == "rapid-mlx":
+            st = read_state("rapid-mlx") or {}
+            ctx = int(st.get("ctx") or DEFAULT_CTX)
+        entry = {
+            "name": name,
+            "limit": {"context": int(ctx), "output": DEFAULT_OUTPUT},
+            "capabilities": {
+                "tools": True,
+                "input": ["text", "image"] if m.vision else ["text"],
+                "output": ["text"],
+            },
+        }
+        out[name] = entry
+
+    for mid in live_ids:
+        if mid in out:
+            ctx = out[mid]["limit"]["context"]
+        else:
+            ctx = DEFAULT_CTX
+        out.setdefault(mid, {
+            "name": mid,
+            "limit": {"context": int(ctx), "output": DEFAULT_OUTPUT},
+            "capabilities": {"tools": True, "input": ["text"], "output": ["text"]},
+        })
+    return out
+
+
+def cmd_sync(args) -> int:
+    models = scan_models()
+    live = {e: served_models(e) if healthy(e) else [] for e in ENGINES}
+    running = [e for e, v in live.items() if v]
+
+    existing: dict = {}
+    if CONFIG.is_file():
+        try:
+            existing = json.loads(CONFIG.read_text())
+        except json.JSONDecodeError as exc:
+            print(red(f"existing {CONFIG} is not valid JSON: {exc}"))
+            print(dim("  refusing to overwrite; fix or remove it first"))
+            return 1
+
+    providers = dict(existing.get("providers") or {})
+    legacy = existing.get("provider") or {}
+
+    for engine, meta in ENGINES.items():
+        plist = _provider_models(models, engine, live.get(engine, []))
+        if not plist:
+            # nothing importable/known: drop a stale entry instead of advertising
+            # models the engine cannot serve
+            providers.pop(engine, None)
+            continue
+        entry = {
+            "name": {"mtplx": "MTPLX",
+                     "rapid-mlx": "Rapid-MLX (Nemotron)",
+                     "omlx": "oMLX",
+                     "mlx": "MLX-LM",
+                     "lmstudio": "LM Studio",
+                     "ollama": "Ollama"}[engine],
+            "package": PROVIDER_PACKAGE,
+            "settings": {"baseURL": f"http://127.0.0.1:{meta['port']}/v1"},
+            "models": plist,
+        }
+        if engine == "rapid-mlx":
+            entry["settings"]["apiKey"] = "local"
+        providers[engine] = entry
+
+    # choose primary + small model
+    primary = None
+    cur = existing.get("model")
+    if isinstance(cur, dict):
+        cur = f"{cur.get('providerID')}/{cur.get('model')}"
+
+    def pick(engine: str, prefer: str = "") -> str | None:
+        names = list(providers.get(engine, {}).get("models") or {})
+        if not names:
+            return None
+        if prefer:
+            hit = [n for n in names if re.search(prefer, n, re.I)]
+            if hit:
+                names = hit
+        names.sort(key=lambda n: (0 if "optimized" in n.lower() else
+                                  1 if "bare" in n.lower() else 2, -len(n)))
+        return f"{engine}/{names[0]}"
+
+    cur_valid = False
+    if isinstance(cur, str):
+        prov, _, mid = cur.partition("/")
+        cur_valid = prov in MANAGED and mid in (providers.get(prov, {}).get("models") or {})
+    mt_live = [str(m.get("id")) for m in live.get("mtplx", []) if m.get("id")]
+
+    if mt_live:
+        # the running MTPLX model is the only one that server answers to
+        primary = f"mtplx/{mt_live[0]}"
+    elif cur_valid and not str(cur).startswith("mtplx/"):
+        primary = cur
+    else:
+        primary = (pick("mtplx", r"qwen38.*optimized") or pick("mtplx")
+                   or pick("omlx") or pick("mlx") or pick("lmstudio"))
+
+    small = None
+    cur_small = existing.get("small_model")
+    if isinstance(cur_small, str):
+        prov, _, mid = cur_small.partition("/")
+        # only keep it if that server is actually up — a title request must not
+        # need an engine nobody started
+        if prov in running and mid in (providers.get(prov, {}).get("models") or {}):
+            small = cur_small
+    if not small:
+        # titles/compaction belong on a small model, never on a resident 27B
+        tiny = [m for m in models
+                if m.fmt == "mlx" and m.engine in ("omlx", "mlx")
+                and m.size <= 8_000_000_000 and (m.ctx or 0) >= 32768
+                and not re.search(r"assistant|draft|mmproj", m.name, re.I)]
+        if tiny:
+            m = sorted(tiny, key=lambda x: x.size)[0]
+            names = providers.get(m.engine, {}).get("models") or {}
+            if m.name in names:
+                small = f"{m.engine}/{m.name}"
+    if not small:
+        # no small pack cached: keep every off-the-shelf path valid
+        small = primary
+    if not small:
+        for eng in ("omlx", "mlx", "lmstudio", "mtplx"):
+            names = providers.get(eng, {}).get("models") or {}
+            if names:
+                small = f"{eng}/{list(names)[0]}"
+                break
+
+    cfg = {k: v for k, v in existing.items() if k not in ("provider", "provider_", "small_model")}
+    cfg["$schema"] = "https://opencode.ai/config.json"
+    cfg["providers"] = providers
+    if primary:
+        cfg["model"] = primary
+    if small:
+        cfg["small_model"] = small
+    # drop the legacy mirror so v2 never sees a stale duplicate
+    cfg.pop("provider", None)
+
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    if CONFIG.is_file() and not CONFIG_BAK.exists():
+        # keep the pristine pre-local-llm config as opencode.json.bak
+        shutil.copy2(CONFIG, CONFIG_BAK)
+    fd, tmp = tempfile.mkstemp(dir=str(CONFIG.parent), prefix=".opencode.", suffix=".json")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            json.dump(cfg, fh, indent=2)
+            fh.write("\n")
+        os.replace(tmp, CONFIG)
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+    counts = ", ".join(f"{e}:{len(providers.get(e, {}).get('models', {}))}"
+                       for e in ENGINES if providers.get(e))
+    print(green(f"synced {CONFIG}"))
+    print(dim(f"  backup: {CONFIG_BAK}"))
+    print(f"  providers  {counts}")
+    print(f"  primary    {bold(primary or '—')}")
+    print(f"  small      {bold(small or '—')}")
+    if running:
+        print(dim(f"  live       {', '.join(running)}"))
+    else:
+        print(dim("  live       none (config built from cached manifests)"))
+    return 0
+
+
+# ---------------------------------------------------------------- commands
+def _table(items: list[Model]) -> None:
+    header = f"{'MODEL':<52} {'SIZE':>8}  {'CTX':>7}  ARCH"
+    print("  " + dim(header))
+    for m in sorted(items, key=lambda x: (-x.size, x.name)):
+        ctx = str(m.ctx) if m.ctx else "—"
+        print(f"  {m.name[:52]:<52} {human(m.size):>8}  {ctx:>7}  {m.arch}")
+
+
+def cmd_list(args) -> int:
+    models = scan_models()
+    if args.json:
+        print(json.dumps([m.__dict__ for m in models], indent=2))
+        return 0
+    if not models:
+        print(yellow("No cached models found."))
+        return 0
+
+    rapid = [m for m in models if m.engine == "rapid-mlx"]
+    mtp = [m for m in models if m.engine == "mtplx"]
+    general = [m for m in models if m.fmt == "mlx" and m.engine not in ("rapid-mlx", "mtplx")]
+    gguf = [m for m in models if m.fmt == "gguf"]
+
+    def state(engine: str) -> str:
+        if healthy(engine):
+            return green("running")
+        return yellow("starting") if read_state(engine) else dim("stopped")
+
+    mtp_port = ENGINES["mtplx"]["port"]
+    print()
+    print(f"{bold('MTPLX')}  {dim(f'127.0.0.1:{mtp_port}')}  [{state('mtplx')}]  "
+          f"{dim(f'{len(mtp)} verified MTP pack(s) — one chat model per server')}")
+    if mtp:
+        _table(mtp)
+    else:
+        print(dim("  (none cached — mtplx pull Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed-FP16)"))
+
+    print()
+    print(f"{bold('Rapid-MLX')}  {dim('127.0.0.1:8000')}  [{state('rapid-mlx')}]  "
+          f"{dim(f'{len(rapid)} Nemotron checkpoint(s)')}")
+    if rapid:
+        _table(rapid)
+    else:
+        print(dim("  (none cached — retired; MTPLX owns the flagship models now)"))
+
+    print()
+    print(f"{bold('oMLX')}  {dim('127.0.0.1:8790')}  [{state('omlx')}]  "
+          f"{dim(f'{len(general)} MLX model(s) — optimal engine for non-Nemotron')}")
+    if general:
+        _table(general)
+    else:
+        print(dim("  (none cached)"))
+
+    print()
+    print(f"{bold('GGUF')}  {dim('lmstudio :1234 / ollama :11434')}  "
+          f"{dim(f'{len(gguf)} file(s) — import with: local-llm up ollama <file>')}")
+    if gguf:
+        _table(gguf)
+    else:
+        print(dim("  (none cached)"))
+
+    print()
+    print(f"{bold('MLX-LM')}  {dim('127.0.0.1:8080')}  [{state('mlx')}]  "
+          f"{dim(f'{len(general)} available — single model: local-llm up mlx <model>')}")
+    print(f"{bold('LM Studio')}  {dim('127.0.0.1:1234')}  [{state('lmstudio')}]  "
+          f"{dim(f'{len(general) + len(gguf)} available — local-llm up lmstudio <model>')}")
+    print()
+    print(dim("  MTPLX packs are routed strictly to mtplx and excluded from omlx / mlx / "
+              "lmstudio; Nemotron to rapid-mlx."))
+    return 0
+
+
+def cmd_up(args) -> int:
+    engine = engine_for(args.engine)
+    if not engine:
+        print(red(f"Unknown engine '{args.engine}'. Choose: {', '.join(ENGINES)}"))
+        return 2
+    models = scan_models()
+    if engine == "mtplx":
+        return UP[engine](models, args.model, args.ctx,
+                          keep_app=bool(getattr(args, "keep_app", False)))
+    return UP[engine](models, args.model, args.ctx)
+
+
+def cmd_down(args) -> int:
+    target = (args.engine or "all").lower()
+    force = bool(getattr(args, "force", False))
+    if target == "all":
+        for e in ENGINES:
+            stop_engine(e, force=force)
+        return 0
+    engine = engine_for(target)
+    if not engine:
+        print(red(f"Unknown engine '{target}'. Choose: all, {', '.join(ENGINES)}"))
+        return 2
+    stop_engine(engine, force=force)
+    return 0
+
+
+def cmd_status(args) -> int:
+    any_up = False
+    for engine, meta in ENGINES.items():
+        st = read_state(engine)
+        up = healthy(engine)
+        any_up = any_up or up
+        dot = green("●") if up else dim("○")
+        pid = st.get("pid") if st else None
+        line = f"{dot} {meta['label']:<12} :{meta['port']:<6} "
+        if up:
+            ids = [str(m.get("id")) for m in served_models(engine)]
+            rss = ""
+            if pid:
+                try:
+                    rss = run(["ps", "-o", "rss=", "-p", str(pid)], timeout=5).stdout.strip()
+                    rss = f" {int(rss)/1048576:.1f}GB" if rss else ""
+                except Exception:
+                    pass
+            line += green("up") + f"{rss:<8} {', '.join(ids[:3])}"
+            if len(ids) > 3:
+                line += dim(f" +{len(ids)-3}")
+            if engine == "mtplx":
+                line += dim("  [app-owned]" if mtplx_app_owned() else "  [headless]")
+        else:
+            line += dim("down")
+            if st and pid:
+                line += dim(f" (stale pid {pid})")
+        print(line)
+    if not any_up:
+        print(dim("\n  nothing running — start one with: local-llm up mtplx"))
+    return 0
+
+
+def cmd_logs(args) -> int:
+    engine = engine_for(args.engine)
+    if not engine:
+        print(red(f"Unknown engine '{args.engine}'"))
+        return 2
+    path = LOGS / f"{engine}.log"
+    if not path.is_file():
+        print(dim(f"no log for {engine} yet ({path})"))
+        return 0
+    if args.follow:
+        os.execvp("tail", ["tail", "-n", str(args.lines), "-f", str(path)])
+    print(tail(path, args.lines))
+    return 0
+
+
+def cmd_doctor(args) -> int:
+    print(bold("engines"))
+    checks = [
+        ("rapid-mlx", "rapid-mlx", ["--version"]),
+        ("omlx", "omlx", ["--version"]),
+        ("mlx_lm.server", "mlx_lm.server", ["--help"]),
+        ("lms", "lms", ["version"]),
+        ("ollama", "ollama", ["--version"]),
+        ("opencode", "opencode", ["--version"]),
+    ]
+    for label, binary, argv in checks:
+        p = have(binary)
+        if not p:
+            print(f"  {red('MISSING')}  {label}")
+            continue
+        try:
+            r = run([p] + argv, timeout=15)
+            raw = (r.stdout + "\n" + r.stderr)
+            raw = re.sub(r"\x1b\[[0-9;]*m", "", raw)
+            lines = [l.strip() for l in raw.splitlines()
+                     if l.strip() and not re.search(r"[_/\\]{2,}", l)]
+            ver = next((l for l in lines if re.search(r"\d+\.\d+", l)), lines[0] if lines else "")
+        except Exception:
+            ver = ""
+        print(f"  {green('ok')}       {label:<14} {dim(ver[:60])}")
+
+    print()
+    print(bold("ports"))
+    for engine, meta in ENGINES.items():
+        owner = port_owner(meta["port"])
+        line = f"  {meta['port']:<6} {engine:<10} "
+        line += green(f"listen {owner}") if owner else dim("free")
+        print(line)
+
+    print()
+    print(bold("rapid-mlx"))
+    if have("rapid-mlx"):
+        v = run(["rapid-mlx", "--version"], timeout=15).stdout.strip()
+        m = re.search(r"(\d+)\.(\d+)\.(\d+)", v)
+        if m:
+            ok = tuple(int(x) for x in m.groups()) >= (0, 16, 2)
+            print(f"  version {v}  {'>= 0.16.2 ok' if ok else red('< 0.16.2 — upgrade: uv tool upgrade rapid-mlx')}")
+        r = run(["rapid-mlx", "ps"], timeout=20).stdout.strip()
+        print("  " + dim(r.splitlines()[0] if r else "no servers"))
+    print()
+    print(bold("mtplx"))
+    binary = mtplx_bin()
+    if not binary:
+        print(f"  {red('MISSING')}  mtplx (install MTPLX.app or: brew install youssofal/mtplx/mtplx)")
+    else:
+        v = run([binary, "--version"], timeout=20).stdout.strip()
+        mm = re.search(r"(\d+)\.(\d+)\.(\d+)", v)
+        ok = bool(mm) and tuple(int(x) for x in mm.groups()) >= (2, 13, 0)
+        print(f"  {binary}")
+        print(f"  version {dim(v or '?')}  "
+              f"{'>= 2.13 ok' if ok else red('< 2.13 — Qwen3.8/Inkling packs need it')}")
+        live = served_models("mtplx")
+        if live:
+            who = "MTPLX.app" if mtplx_app_owned() else "headless"
+            print("  " + dim(f"serving {live[0].get('id')} ({who})"))
+        else:
+            print("  " + dim("not serving"))
+    print()
+    print(bold("config"))
+    print(f"  {CONFIG}  {'ok' if CONFIG.is_file() else red('missing')}")
+    print(f"  backup  {CONFIG_BAK}  {'ok' if CONFIG_BAK.is_file() else dim('none')}")
+    return 0
+
+
+def cmd_env(args) -> int:
+    for engine, meta in ENGINES.items():
+        print(f"{engine:<10} http://127.0.0.1:{meta['port']}/v1")
+    return 0
+
+
+# ---------------------------------------------------------------- main
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="local-llm",
+        description="Headless manager for every local LLM engine (mtplx, rapid-mlx, omlx, mlx, lmstudio, ollama).",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""examples:
+  local-llm list
+  local-llm up mtplx                                  # Qwen 3.8 27B (coding)
+  local-llm up mtplx inkling                          # Inkling 2 Mini (web/agents)
+  local-llm down mtplx
+  local-llm up omlx
+  local-llm down all
+  local-llm sync                                      # after switching models
+  opencode                                            # TUI, uses config model
+  opencode run -m mtplx/mtplx-qwen38-27b-optimized-speed-fp16 "hello"
+
+MTPLX.app shows 'Stopped' for any server it did not launch, so up/down close
+the app first (--keep-app / --force leave it open). One control surface.
+""",
+    )
+    parser.add_argument("--version", action="version",
+                        version=f"local-llm {__version__}")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p = sub.add_parser("list", aliases=["ls", "models"], help="list cached models by optimal engine")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_list)
+
+    p = sub.add_parser("up", help="start an engine headlessly")
+    p.add_argument("engine", help="mtplx | rapid-mlx | omlx | mlx | lmstudio | ollama")
+    p.add_argument("model", nargs="?", help="model name, repo id, or path")
+    p.add_argument("--ctx", "--context", dest="ctx", type=int, default=None,
+                   help=f"context window (default {DEFAULT_CTX}, or $LOCAL_LLM_CTX)")
+    p.add_argument("--keep-app", dest="keep_app", action="store_true",
+                   help="leave MTPLX.app open (only attach; never quit it)")
+    p.set_defaults(func=cmd_up)
+
+    p = sub.add_parser("down", help="stop engines")
+    p.add_argument("engine", nargs="?", default="all")
+    p.add_argument("--force", action="store_true",
+                   help="leave MTPLX.app running (it will report this stop as a crash)")
+    p.set_defaults(func=cmd_down)
+
+    p = sub.add_parser("status", help="show engines, ports and served models")
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("sync", help="rebuild ~/.config/opencode/opencode.json providers")
+    p.set_defaults(func=cmd_sync)
+
+    p = sub.add_parser("logs", help="show an engine log")
+    p.add_argument("engine")
+    p.add_argument("-n", "--lines", type=int, default=40)
+    p.add_argument("-f", "--follow", action="store_true")
+    p.set_defaults(func=cmd_logs)
+
+    p = sub.add_parser("doctor", help="check binaries, ports and versions")
+    p.set_defaults(func=cmd_doctor)
+
+    p = sub.add_parser("env", help="print local endpoint URLs")
+    p.set_defaults(func=cmd_env)
+
+    args = parser.parse_args()
+    if not getattr(args, "cmd", None):
+        parser.print_help()
+        return 0
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
