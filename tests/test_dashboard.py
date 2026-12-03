@@ -140,3 +140,35 @@ def test_m_opens_model_picker_and_a_choice_starts_that_model(tmp_path):
             assert calls == [("start", "omlx", "some-model")]
 
     run_async(scenario())
+
+
+def test_tab_moves_focus_to_the_next_card(tmp_path):
+    ctx, _ = make_ctx(tmp_path, up=())
+
+    async def scenario():
+        app = Dashboard(ctx)
+        async with app.run_test(size=(120, 44)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            app.set_focus(app.query_one("#card-mtplx", EngineCard))
+            await pilot.press("tab")
+            await pilot.pause()
+            assert app.focused is app.query_one("#card-rapid-mlx", EngineCard)
+
+    run_async(scenario())
+
+
+def test_picking_an_already_served_model_does_not_start_it_again(tmp_path):
+    ctx, calls = make_ctx(tmp_path, up=("omlx",))
+
+    async def scenario():
+        app = Dashboard(ctx)
+        async with app.run_test(size=(120, 44)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            app._model_picked(("omlx", "omlx-model"))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert calls == []
+
+    run_async(scenario())

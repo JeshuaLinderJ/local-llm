@@ -370,6 +370,15 @@ class Dashboard(App):
         engine, name = choice
         if self._busy:
             return
+        try:
+            card = self.query_one(f"#card-{engine}", EngineCard)
+        except Exception:
+            card = None
+        if card and card.status and card.status.up and name in card.status.models:
+            # Asking the supervisor to "start" the model it already serves is
+            # a no-op it reports as success; say so instead of faking work.
+            self.notify(f"{engine} already serves {name}")
+            return
         self._busy = True
         self.run_worker(lambda: self._do_start(engine, name), thread=True, group="action")
 

@@ -26,10 +26,11 @@ optional layer.
   (uv marks its managed interpreter externally managed; plain `uv pip install`
   refuses). `requirements-tui.txt` pins the intent; `doctor` reports whether
   `textual` imports.
-- Tests: 14 new (`tests/test_telemetry.py`, `tests/test_dashboard.py`) covering
+- Tests: 16 new (`tests/test_telemetry.py`, `tests/test_dashboard.py`) covering
   live/completed/torn flight events, oMLX line + stats fallback, ignoring
   `ABORTING` log noise, six-card rendering, provenance text, start/stop
-  exactly once, the busy guard, the log modal, and the model picker.
+  exactly once, the busy guard, tab focus order, the log modal, the model
+  picker, and not re-starting a model that is already served.
 
 ## 1.1.4 — 2026-12-03 (model switching, all engines)
 
