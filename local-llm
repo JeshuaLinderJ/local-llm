@@ -9,7 +9,7 @@ Engines and ports:
     lmstudio    1234    LM Studio headless server (lms)
     ollama      11434   GGUF (importable)
 
-Commands: list | up | down | status | sync | openui | bench | logs | doctor | env
+Commands: list | up | down | status | tui | sync | openui | bench | logs | doctor | env
 Everything is terminal-only; no GUI is ever opened.
 """
 
@@ -31,7 +31,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "1.1.2"
+__version__ = "1.2.0"
 HOME = Path.home()
 STATE = HOME / ".local/state/local-llm"
 LOGS = STATE / "logs"
@@ -226,6 +226,48 @@ def served_models(engine: str) -> list[dict]:
     if not data:
         return []
     return list(data.get("data") or [])
+
+
+def live_model_ids(engine: str) -> list[str]:
+    return [str(m.get("id")) for m in served_models(engine) if m.get("id")]
+
+
+def model_is_live(engine: str, model: "Model") -> bool:
+    """True only when the live server answers to this inventory entry.
+
+    `healthy()` means "an HTTP server answers"; it does not mean the model in
+    the request is loaded. oMLX, mlx_lm.server and LM Studio report ids that
+    differ from the inventory name (link name, path, modelKey), so compare each
+    form we know instead of trusting a bare health check.
+    """
+    ids = live_model_ids(engine)
+    if not ids:
+        return False
+    names = {model.name, model.repo}
+    if engine == "mtplx":
+        names.add(_mtplx_served_id(model.name))
+    elif engine == "lmstudio":
+        key = _lms_key(model.path)
+        if key:
+            names.add(key)
+    rp = os.path.realpath(model.path)
+    for mid in ids:
+        if mid in names:
+            return True
+        try:
+            if os.path.realpath(mid) == rp:
+                return True
+        except OSError:
+            pass
+    if engine == "omlx":
+        # oMLX's state file stores the raw query, not a served id; it would
+        # claim a model the server never indexed.
+        return False
+    st = read_state(engine) or {}
+    said = str(st.get("model") or "")
+    if said and (said in names or os.path.realpath(said) == rp):
+        return True
+    return False
 
 
 def pid_file(engine: str) -> Path:
@@ -825,6 +867,18 @@ def up_rapid_mlx(models: list[Model], query: str | None, ctx: int | None) -> int
         print(yellow(f"'{model.repo}' is not a Nemotron checkpoint; routing it to omlx instead."))
         return up_omlx(models, query, None)
 
+    if healthy("rapid-mlx"):
+        if not query or model_is_live("rapid-mlx", model):
+            print(yellow(f"rapid-mlx: already serving on :{ENGINES['rapid-mlx']['port']} "
+                         f"— {', '.join(live_model_ids('rapid-mlx'))}"))
+            return 0
+        live = ", ".join(live_model_ids("rapid-mlx")) or "another model"
+        print(dim(f"  switching {live} → {model.name} (single-model server)"))
+        if not stop_engine("rapid-mlx", quiet=True):
+            print(red("rapid-mlx: could not stop the running server (not started by local-llm)"))
+            print(dim("  stop it in rapid-mlx, then retry"))
+            return 1
+
     ctx = ctx or DEFAULT_CTX
     cmd = [
         rapid, "serve", model.path,
@@ -871,15 +925,40 @@ def up_omlx(models: list[Model], query: str | None, ctx: int | None) -> int:
         print(red("omlx not installed. Run: uv tool install omlx"))
         return 1
     _sync_omlx_links(models)
+    model = None
+    if query:
+        model = find_model(models, "omlx", query)
+        if not model:
+            print(red(f"No cached MLX model matches '{query}'."))
+            return 1
+        if model.fmt != "mlx" or model.engine in ("rapid-mlx", "mtplx"):
+            print(red(f"{model.repo} is not served by oMLX."))
+            if model.engine in ("rapid-mlx", "mtplx"):
+                print(dim(f"  use: local-llm up {model.engine} {model.name}"))
+            elif model.fmt == "gguf":
+                print(dim("  oMLX only loads MLX safetensors; use LM Studio or Ollama for GGUF."))
+            return 1
     cmd = [have("omlx"), "serve", "--headless", "--host", "127.0.0.1",
            "--port", str(ENGINES["omlx"]["port"]), "--model-dir", str(OMLX_LINKS),
            "--no-hf-cache"]
-    if query:
-        m = find_model(models, "omlx", query)
-        if not m:
-            print(red(f"No cached MLX model matches '{query}'."))
+    if healthy("omlx"):
+        port = ENGINES["omlx"]["port"]
+        if not model:
+            print(yellow(f"omlx: already listening on :{port}"))
+            return 0
+        if model_is_live("omlx", model):
+            print(dim(f"  {model.name} is already in the live model set; attached"))
+            return 0
+        # oMLX snapshots --model-dir at startup. A model linked in afterwards
+        # stays invisible until the server is restarted, which is the "stuck on
+        # the previous model" case: `up` used to see a healthy server and stop.
+        print(dim(f"  {model.name} is not in the running oMLX set — restarting to pick up the link"))
+        if not stop_engine("omlx", quiet=True):
+            print(red("omlx: could not stop the running server (not started by local-llm)"))
+            print(dim("  stop it in oMLX, then retry"))
             return 1
-        print(dim(f"  serving all non-Nemotron MLX models; requested default: {m.name}"))
+    if model:
+        print(dim(f"  serving all non-Nemotron MLX models; requested default: {model.name}"))
     return 0 if spawn("omlx", cmd, model=query, ctx=ctx, wait=120) else 1
 
 
@@ -902,6 +981,17 @@ def up_mlx(models: list[Model], query: str | None, ctx: int | None) -> int:
     if model.fmt != "mlx":
         print(red("mlx_lm.server only loads MLX safetensors directories, not GGUF."))
         return 1
+    if healthy("mlx"):
+        if not query or model_is_live("mlx", model):
+            print(yellow(f"mlx: already serving on :{ENGINES['mlx']['port']} "
+                         f"— {', '.join(live_model_ids('mlx'))}"))
+            return 0
+        live = ", ".join(live_model_ids("mlx")) or "another model"
+        print(dim(f"  switching {live} → {model.name} (single-model server)"))
+        if not stop_engine("mlx", quiet=True):
+            print(red("mlx: could not stop the running server (not started by local-llm)"))
+            print(dim("  stop it in mlx_lm.server, then retry"))
+            return 1
     cmd = [binary, "--model", model.path, "--host", "127.0.0.1",
            "--port", str(ENGINES["mlx"]["port"]), "--max-tokens", str(DEFAULT_OUTPUT)]
     print(dim(f"  model: {model.repo} ({human(model.size)})"))
@@ -922,6 +1012,31 @@ def _lms_key(path: str) -> str | None:
             if os.path.realpath(str(HOME / ".lmstudio/models" / it["path"])) == rp:
                 return it.get("modelKey")
     return None
+
+
+def _lms_loaded() -> set[str]:
+    """Keys/identifiers currently resident in LM Studio (`lms ps --json`).
+
+    `/v1/models` lists downloaded models, not loaded ones, so it cannot be
+    used to decide whether a switch is needed.
+    """
+    if not have("lms"):
+        return set()
+    try:
+        r = run(["lms", "ps", "--json"], timeout=30)
+        blob = r.stdout[r.stdout.find("["):]
+        items = json.loads(blob) if blob.strip() else []
+    except Exception:
+        return set()
+    out: set[str] = set()
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        for key in ("modelKey", "identifier", "path"):
+            v = it.get(key)
+            if v:
+                out.add(str(v))
+    return out
 
 
 def up_lmstudio(models: list[Model], query: str | None, ctx: int | None) -> int:
@@ -956,6 +1071,20 @@ def up_lmstudio(models: list[Model], query: str | None, ctx: int | None) -> int:
         print(yellow(f"lmstudio: already listening on :{port}"))
     if model:
         key = _lms_key(model.path) or model.name
+        loaded = _lms_loaded()
+        if key in loaded or model.name in loaded:
+            print(green(f"lmstudio: {key} already loaded"))
+            return 0
+        if loaded:
+            # LM Studio will happily stack a second resident model; on a 64 GB
+            # Mac that leaves the old one competing for the same memory, or the
+            # load fails and requests keep hitting the previous model.
+            print(dim(f"  unloading {', '.join(sorted(loaded))} first"))
+            u = run(["lms", "unload", "--all"], timeout=60)
+            if u.returncode != 0:
+                print(red("lms unload --all failed"))
+                print(dim((u.stdout + u.stderr).strip()[-1500:]))
+                return 1
         print(dim(f"  loading {key} ctx={ctx}"))
         r = run(["lms", "load", key, "--context-length", str(ctx), "--gpu", "max", "-y"], timeout=600)
         if r.returncode != 0:
@@ -2087,6 +2216,49 @@ def cmd_doctor(args) -> int:
     print(bold("config"))
     print(f"  {CONFIG}  {'ok' if CONFIG.is_file() else red('missing')}")
     print(f"  backup  {CONFIG_BAK}  {'ok' if CONFIG_BAK.is_file() else dim('none')}")
+    print()
+    print(bold("tui"))
+    try:
+        import textual
+        print(f"  {green('ok')}       textual {textual.__version__}")
+    except ImportError:
+        print(f"  {red('MISSING')}  textual (uv pip install textual)")
+    return 0
+
+
+def cmd_tui(args) -> int:
+    # The script is invoked through a symlink in ~/.local/bin, so sys.path[0]
+    # is the symlink's directory, not the repo root. Add the real parent.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        from lltui import dashboard
+        from lltui.status import Ctx
+    except ImportError:
+        print(red("textual missing — uv pip install textual"))
+        return 1
+
+    def _start(engine, model=None, ctx=None):
+        models = scan_models()
+        if engine == "mtplx":
+            return UP[engine](models, model, ctx, keep_app=False)
+        return UP[engine](models, model, ctx)
+
+    def _owned(engine):
+        return mtplx_app_owned() if engine == "mtplx" else False
+
+    ctx = Ctx(
+        engines=ENGINES,
+        home=HOME,
+        logs_dir=LOGS,
+        models=scan_models,
+        healthy=healthy,
+        served=served_models,
+        state=read_state,
+        start=_start,
+        stop=lambda engine: stop_engine(engine, quiet=True),
+        app_owned=_owned,
+    )
+    dashboard.run(ctx)
     return 0
 
 
@@ -2110,6 +2282,7 @@ def main() -> int:
   local-llm up omlx
   local-llm down all
   local-llm sync                                      # after switching models
+  local-llm tui                                       # live dashboard, s/m/l/r/q
   local-llm bench omlx qwen3-coder --runs 3            # prefill + decode, per engine
   opencode                                            # TUI, uses config model
   opencode run -m mtplx/mtplx-qwen38-27b-optimized-speed-fp16 "hello"
@@ -2143,6 +2316,9 @@ the app first (--keep-app / --force leave it open). One control surface.
 
     p = sub.add_parser("status", help="show engines, ports and served models")
     p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("tui", help="live dashboard (Textual; needs textual)")
+    p.set_defaults(func=cmd_tui)
 
     p = sub.add_parser("sync", help="rebuild ~/.config/opencode/opencode.json providers")
     p.set_defaults(func=cmd_sync)

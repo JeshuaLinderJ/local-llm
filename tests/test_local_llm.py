@@ -330,3 +330,131 @@ def test_up_mtplx_refuses_model_outside_its_folders(llm, monkeypatch):
            fmt="gguf", engine="omlx")
     assert llm.up_mtplx([gg], "qwen", None) == 1
     assert "cmd" not in seen
+
+
+# ------------------------------------------------------- model switching
+class _R:
+    returncode = 0
+    stdout = ""
+    stderr = ""
+
+
+def _switch_fakes(llm, monkeypatch, live, stop_ok=True):
+    calls: list[tuple] = []
+    monkeypatch.setattr(llm, "healthy", lambda engine, timeout=1.5: True)
+    monkeypatch.setattr(llm, "served_models", lambda engine: [{"id": i} for i in live])
+
+    def fake_stop(engine, quiet=False, force=False):
+        calls.append(("stop", engine))
+        return stop_ok
+
+    def fake_spawn(engine, cmd, model=None, ctx=None, wait=0):
+        calls.append(("spawn", engine))
+        return True
+
+    monkeypatch.setattr(llm, "stop_engine", fake_stop)
+    monkeypatch.setattr(llm, "spawn", fake_spawn)
+    return calls
+
+
+def test_up_mlx_switches_when_a_different_model_is_served(llm, monkeypatch, tmp_path):
+    a = M(llm, "Acme/A", "A", str(tmp_path / "a"), "lmstudio", engine="omlx")
+    b = M(llm, "Acme/B", "B", str(tmp_path / "b"), "lmstudio", engine="omlx")
+    monkeypatch.setattr(llm, "have", lambda name: "/bin/mlx_lm.server")
+    monkeypatch.setattr(llm, "find_model", lambda models, engine, q: b)
+    calls = _switch_fakes(llm, monkeypatch, [a.path])
+
+    assert llm.up_mlx([a, b], "B", None) == 0
+    assert calls == [("stop", "mlx"), ("spawn", "mlx")]
+
+
+def test_up_mlx_attaches_when_the_requested_model_is_live(llm, monkeypatch, tmp_path):
+    b = M(llm, "Acme/B", "B", str(tmp_path / "b"), "lmstudio", engine="omlx")
+    monkeypatch.setattr(llm, "have", lambda name: "/bin/mlx_lm.server")
+    monkeypatch.setattr(llm, "find_model", lambda models, engine, q: b)
+    calls = _switch_fakes(llm, monkeypatch, [b.path])
+
+    assert llm.up_mlx([b], "B", None) == 0
+    assert calls == []
+
+
+def test_up_omlx_restarts_to_index_a_model_added_after_start(llm, monkeypatch, tmp_path):
+    a = M(llm, "Acme/A", "A", str(tmp_path / "a"), "lmstudio", engine="omlx")
+    b = M(llm, "Acme/B", "B", str(tmp_path / "b"), "lmstudio", engine="omlx")
+    monkeypatch.setattr(llm, "have", lambda name: "/bin/omlx")
+    monkeypatch.setattr(llm, "find_model", lambda models, engine, q: b)
+    monkeypatch.setattr(llm, "_sync_omlx_links", lambda models: None)
+    calls = _switch_fakes(llm, monkeypatch, [a.name])
+
+    assert llm.up_omlx([a, b], "B", None) == 0
+    assert calls == [("stop", "omlx"), ("spawn", "omlx")]
+
+
+def test_up_omlx_attaches_when_the_model_is_in_the_live_set(llm, monkeypatch, tmp_path):
+    b = M(llm, "Acme/B", "B", str(tmp_path / "b"), "lmstudio", engine="omlx")
+    monkeypatch.setattr(llm, "have", lambda name: "/bin/omlx")
+    monkeypatch.setattr(llm, "find_model", lambda models, engine, q: b)
+    monkeypatch.setattr(llm, "_sync_omlx_links", lambda models: None)
+    calls = _switch_fakes(llm, monkeypatch, [b.name])
+
+    assert llm.up_omlx([b], "B", None) == 0
+    assert calls == []
+
+
+def test_up_omlx_rejects_a_pack_it_does_not_link(llm, monkeypatch, tmp_path):
+    pack = M(llm, "Youssofal/Q", "Q", str(tmp_path / "q"), "lmstudio",
+             engine="mtplx", ctx=262144)
+    monkeypatch.setattr(llm, "have", lambda name: "/bin/omlx")
+    monkeypatch.setattr(llm, "find_model", lambda models, engine, q: pack)
+    monkeypatch.setattr(llm, "_sync_omlx_links", lambda models: None)
+    calls = _switch_fakes(llm, monkeypatch, [])
+
+    assert llm.up_omlx([pack], "Q", None) == 1
+    assert calls == []
+
+
+def test_up_mlx_refuses_to_fake_a_switch_when_it_cannot_stop(llm, monkeypatch, tmp_path):
+    a = M(llm, "Acme/A", "A", str(tmp_path / "a"), "lmstudio", engine="omlx")
+    b = M(llm, "Acme/B", "B", str(tmp_path / "b"), "lmstudio", engine="omlx")
+    monkeypatch.setattr(llm, "have", lambda name: "/bin/mlx_lm.server")
+    monkeypatch.setattr(llm, "find_model", lambda models, engine, q: b)
+    calls = _switch_fakes(llm, monkeypatch, [a.path], stop_ok=False)
+
+    assert llm.up_mlx([a, b], "B", None) == 1
+    assert calls == [("stop", "mlx")]
+
+
+def test_up_lmstudio_unloads_the_previous_model_first(llm, monkeypatch, tmp_path):
+    m = M(llm, "Acme/B", "B", str(tmp_path / "b"), "lmstudio", engine="omlx")
+    calls: list[list[str]] = []
+    monkeypatch.setattr(llm, "have", lambda name: "/bin/lms")
+    monkeypatch.setattr(llm, "healthy", lambda engine, timeout=1.5: True)
+    monkeypatch.setattr(llm, "find_model", lambda models, engine, q: m)
+    monkeypatch.setattr(llm, "_lms_key", lambda path: "key-b")
+    monkeypatch.setattr(llm, "_lms_loaded", lambda: {"key-a"})
+
+    def fake_run(argv, **kw):
+        calls.append(argv)
+        return _R()
+
+    monkeypatch.setattr(llm, "run", fake_run)
+
+    assert llm.up_lmstudio([m], "B", None) == 0
+    assert sum(1 for a in calls if a[:3] == ["lms", "unload", "--all"]) == 1
+    assert calls.index(["lms", "unload", "--all"]) < calls.index(
+        ["lms", "load", "key-b", "--context-length", str(llm.DEFAULT_CTX),
+         "--gpu", "max", "-y"])
+
+
+def test_up_lmstudio_does_not_reload_an_already_loaded_model(llm, monkeypatch, tmp_path):
+    m = M(llm, "Acme/B", "B", str(tmp_path / "b"), "lmstudio", engine="omlx")
+    calls: list[list[str]] = []
+    monkeypatch.setattr(llm, "have", lambda name: "/bin/lms")
+    monkeypatch.setattr(llm, "healthy", lambda engine, timeout=1.5: True)
+    monkeypatch.setattr(llm, "find_model", lambda models, engine, q: m)
+    monkeypatch.setattr(llm, "_lms_key", lambda path: "key-b")
+    monkeypatch.setattr(llm, "_lms_loaded", lambda: {"key-b"})
+    monkeypatch.setattr(llm, "run", lambda argv, **kw: calls.append(argv) or _R())
+
+    assert llm.up_lmstudio([m], "B", None) == 0
+    assert not [a for a in calls if a[:2] in (["lms", "load"], ["lms", "unload"])]

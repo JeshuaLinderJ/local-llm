@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.1.4 — 2026-12-03 (model switching, all engines)
+
+Fixes the "stuck on the previous model" case: a health check meant "an HTTP
+server answers", so `up <engine> <other-model>` could return success while the
+old model stayed resident.
+
+- **oMLX (root cause, verified live):** oMLX snapshots `--model-dir` at startup.
+  A model linked in afterwards is invisible to `/v1/models` until a restart
+  (confirmed by adding a symlink at runtime: the live list did not change).
+  `up omlx <model>` now attaches when the model is in the live set, otherwise
+  restarts the server to re-index the links. It also rejects GGUF and MTPLX
+  packs it never links instead of silently serving something else.
+- **mlx / rapid-mlx:** single-model servers now verify the served id/path.
+  Same model → attach; different model → stop the old server, then start the
+  requested one. If the server was not started by local-llm, the command fails
+  with an explicit instruction rather than pretending to switch.
+- **LM Studio:** `/v1/models` lists downloaded models, not loaded ones. The
+  switch path now reads `lms ps --json`; a different model is loaded only after
+  `lms unload --all`, and an already-loaded model is left alone. This stops a
+  second resident model competing for the same 64 GB.
+- **MTPLX** already switched; it keeps its session-bank-aware stop path.
+- `model_is_live()` compares every id form the engines use (inventory name,
+  repo, served id, real path, LM Studio modelKey), and oMLX deliberately does
+  not trust its state file (it stores the raw query, not a served id).
+- Tests: 8 new (`tests/test_local_llm.py`) for switch/attach/no-op, refusal to
+  fake a switch, oMLX restart vs attach vs rejection, and LM Studio
+  unload-before-load vs already-loaded.
+
 ## 1.1.3 — 2026-12-02 (Phase 1: MTPLX knob testing)
 
 **Discovery: Qwen 27B at 262k context fails on this Mac**
