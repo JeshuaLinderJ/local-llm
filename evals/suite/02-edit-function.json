@@ -1,0 +1,7 @@
+{
+  "name": "edit-function",
+  "prompt": "calc.py has a bug in the add() function — it returns the wrong value for some inputs. Fix it; do not edit check.py. Run `python3 check.py` and make it print ok.",
+  "fixture": "fixtures/edit-function",
+  "verify": "python3 check.py",
+  "timeout": 600
+}

@@ -1019,3 +1019,20 @@ def test_cmd_stats_bad_since_returns_2(llm, capsys):
     assert llm.cmd_stats(types.SimpleNamespace(since="nonsense", json=False)) == 2
     out = capsys.readouterr().out
     assert "bad --since" in out
+
+
+def test_eval_suite_tasks_well_formed(llm):
+    from pathlib import Path
+
+    suite = Path(__file__).resolve().parents[1] / "evals" / "suite"
+    tasks = sorted(suite.glob("*.json"))
+    assert len(tasks) == 6
+    names = set()
+    for t in tasks:
+        obj = json.loads(t.read_text())
+        for key in ("name", "prompt", "fixture", "verify"):
+            assert obj.get(key), f"{t.name} missing {key}"
+        assert obj["name"] not in names
+        names.add(obj["name"])
+        assert (suite / obj["fixture"]).is_dir(), f"{t.name} fixture missing"
+        assert obj["verify"].strip()

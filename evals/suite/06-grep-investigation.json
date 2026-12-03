@@ -1,0 +1,7 @@
+{
+  "name": "grep-investigation",
+  "prompt": "Find the value of API_TOKEN in this directory and write only the value (not the quoted string) to token.txt.",
+  "fixture": "fixtures/grep-investigation",
+  "verify": "test \"$(tr -d '[:space:]' < token.txt)\" = \"zebra-42\"",
+  "timeout": 600
+}

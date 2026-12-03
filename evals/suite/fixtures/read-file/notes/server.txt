@@ -1,0 +1,5 @@
+# notes — server configuration (do not modify)
+host = 127.0.0.1
+log_level = info
+port: 8790
+max_connections = 32

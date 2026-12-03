@@ -1,0 +1,7 @@
+{
+  "name": "multi-file-rename",
+  "prompt": "In app/util.py the function `fetch_rows` is used by app/main.py. Rename it to `load_rows` everywhere it is referenced and mentioned (call sites, docstrings, comments). Do not change behavior.",
+  "fixture": "fixtures/multi-file-rename",
+  "verify": "python3 -c \"import app.util as u; assert hasattr(u, 'load_rows')\" && ! grep -rq fetch_rows app",
+  "timeout": 600
+}

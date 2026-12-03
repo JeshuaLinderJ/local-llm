@@ -1,0 +1,7 @@
+{
+  "name": "read-file",
+  "prompt": "Read notes/server.txt and write only the port number (no label, no quotes) to answer.txt.",
+  "fixture": "fixtures/read-file",
+  "verify": "test \"$(tr -d '[:space:]' < answer.txt)\" = \"8790\"",
+  "timeout": 600
+}

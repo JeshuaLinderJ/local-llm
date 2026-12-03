@@ -1,0 +1,7 @@
+{
+  "name": "review-diff",
+  "prompt": "Read change.diff, then write one single-line commit message for the change to message.txt — imperative mood, at most 72 characters, no attribution or tool trailer.",
+  "fixture": "fixtures/review-diff",
+  "verify": "test -s message.txt && test \"$(wc -l < message.txt | tr -d ' ')\" -le 1 && test \"$(wc -c < message.txt | tr -d ' ')\" -le 73 && ! grep -Eiq 'co-authored-by|generated with|claude|codex' message.txt",
+  "timeout": 600
+}

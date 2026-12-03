@@ -1,0 +1,7 @@
+{
+  "name": "fix-failing-test",
+  "prompt": "check_stats.py fails. Read the failure output, find the bug in stats.py, and fix it without editing check_stats.py. Run `python3 check_stats.py` until it prints ok.",
+  "fixture": "fixtures/fix-failing-test",
+  "verify": "python3 check_stats.py",
+  "timeout": 600
+}
