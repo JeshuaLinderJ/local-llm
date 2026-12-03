@@ -9,7 +9,7 @@ Engines and ports:
     lmstudio    1234    LM Studio headless server (lms)
     ollama      11434   GGUF (importable)
 
-Commands: list | up | down | status | tui | sync | openui | bench | logs | doctor | env
+Commands: list | up | down | status | tui | sync | use | openui | bench | logs | doctor | env
 Everything is terminal-only; no GUI is ever opened.
 """
 
@@ -37,6 +37,7 @@ STATE = HOME / ".local/state/local-llm"
 LOGS = STATE / "logs"
 SHARE = HOME / ".local/share/local-llm"
 OMLX_LINKS = SHARE / "omlx-models"
+DEFAULT = STATE / "default.json"
 CONFIG = HOME / ".config/opencode/opencode.json"
 CONFIG_BAK = HOME / ".config/opencode/opencode.json.bak"
 OPENUI_ASSET = Path(__file__).resolve().parent / "assets/openui-lang.md"
@@ -61,6 +62,17 @@ ENGINES = {
     "ollama": {"port": 11434, "label": "Ollama", "aliases": ["ollama"]},
 }
 MANAGED = set(ENGINES)
+# `local-llm use` aliases are substring seeds, not hard-coded model ids:
+# an alias expands to a seed that match_models matches against name/repo.
+ALIASES = {
+    "qwen": "qwen3.8",
+    "inkling": "inkling",
+    "flint": "flint",
+    "gemma": "gemma-4",
+    "raon": "raon",
+}
+# Checkpoints this matches are never used as chat models.
+_NOT_CHAT = re.compile(r"assistant|draft|mmproj", re.I)
 PROVIDER_PACKAGE = "@opencode/ai/providers/openai-compatible"
 DEFAULT_OUTPUT = 16384
 DEFAULT_CTX = int(os.environ.get("LOCAL_LLM_CTX", "65536"))
@@ -577,6 +589,78 @@ def find_model(models: list[Model], engine: str, query: str) -> Model | None:
             if ql in m.name.lower() or ql in m.repo.lower():
                 return m
     return None
+
+
+def match_models(models: list[Model], query: str) -> list[Model]:
+    """Resolve a user-supplied name/path/alias to every chat model that matches.
+
+    Alias substitution happens first; the remainder matches realpath, then exact
+    (name/repo/basename), then substring, then alphanumeric-normalised, and the
+    first non-empty tier wins, in scan order. Non-chat checkpoints are skipped.
+    """
+    q = query.strip()
+    ql = q.lower()
+    if ql in ALIASES:
+        q = ALIASES[ql]
+        ql = q.lower()
+    exp = os.path.expanduser(q)
+    chat = [m for m in models
+            if not _NOT_CHAT.search(m.name) and not _NOT_CHAT.search(m.repo)]
+
+    hits = [m for m in chat if os.path.realpath(exp) == os.path.realpath(m.path)]
+    if hits:
+        return hits
+    hits = [m for m in chat
+            if ql == m.name.lower() or ql == m.repo.lower()
+            or ql == os.path.basename(m.path).lower()]
+    if hits:
+        return hits
+    hits = [m for m in chat
+            if ql in m.name.lower() or ql in m.repo.lower()]
+    if hits:
+        return hits
+    qn = re.sub(r"[^a-z0-9]+", "", ql)
+    hits = [m for m in chat
+            if qn and qn in re.sub(r"[^a-z0-9]+", "", (m.name + " " + m.repo).lower())]
+    if hits:
+        return hits
+    return []
+
+
+def _provider_id(m: Model, engine: str) -> str:
+    """The id an engine serves this checkpoint under."""
+    if engine == "mtplx":
+        return _mtplx_served_id(m.name)
+    if engine == "lmstudio":
+        return _lms_map().get(os.path.realpath(m.path)) or m.name
+    return m.name
+
+
+def model_provider_id(m: Model) -> str:
+    """The id the model's own engine advertises for it."""
+    return _provider_id(m, m.engine)
+
+
+def resolve_model_arg(models: list[Model], arg: str) -> tuple[Model | None, str | None]:
+    """Resolve a `use` argument to one model, or to an error message."""
+    arg = (arg or "").strip()
+    head, sep, tail = arg.partition("/")
+    if sep and (engine := engine_for(head)):
+        m = find_model(models, engine, tail)
+        if m is None:
+            return None, f"no model matches '{arg}'"
+        if m.engine != engine and engine not in m.also:
+            return None, f"{engine} cannot serve '{m.name}'"
+        return m, None
+    hits = match_models(models, arg)
+    if not hits:
+        return None, f"no model matches '{arg}'"
+    if len(hits) > 1:
+        lines = [f"'{arg}' is ambiguous ({len(hits)} models):"]
+        for m in hits:
+            lines.append(f"  {m.engine}/{model_provider_id(m)}")
+        return None, "\n".join(lines)
+    return hits[0], None
 
 
 # ---------------------------------------------------------------- process control
@@ -1521,9 +1605,18 @@ def cmd_sync(args) -> int:
         cur_valid = prov in MANAGED and mid in (providers.get(prov, {}).get("models") or {})
     mt_live = [str(m.get("id")) for m in live.get("mtplx", []) if m.get("id")]
 
+    default = read_default()
+    default_valid = False
+    if default is not None:
+        dprov, dmid = default
+        if dprov in MANAGED and dmid in (providers.get(dprov, {}).get("models") or {}):
+            default_valid = True
+
     if mt_live:
         # the running MTPLX model is the only one that server answers to
         primary = f"mtplx/{mt_live[0]}"
+    elif default_valid:
+        primary = f"{default[0]}/{default[1]}"
     elif cur_valid and not str(cur).startswith("mtplx/"):
         primary = cur
     else:
@@ -1600,6 +1693,41 @@ def cmd_sync(args) -> int:
     for path, state in install_openui():
         line = f"  openui     {state:<9} {path}"
         print(yellow(line) if state not in ("installed", "unchanged") else dim(line))
+    return 0
+
+
+# ---------------------------------------------------------------- default model
+def read_default() -> tuple[str, str] | None:
+    """The persisted default as (engine, model id), or None when unreadable."""
+    try:
+        data = json.loads(DEFAULT.read_text())
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    raw = data.get("model")
+    if not isinstance(raw, str):
+        return None
+    prov, sep, mid = raw.partition("/")
+    if not sep or not prov or not mid:
+        return None
+    return (prov, mid)
+
+
+def cmd_use(args) -> int:
+    models = scan_models()
+    m, err = resolve_model_arg(models, args.model)
+    if m is None or err is not None:
+        print(red(err if err else f"no model matches '{args.model}'"))
+        return 1
+    head, sep, _tail = str(args.model).partition("/")
+    engine = engine_for(head) if sep and engine_for(head) else m.engine
+    provider_id = _provider_id(m, engine)
+    ensure_dirs()
+    DEFAULT.write_text(json.dumps({"model": f"{engine}/{provider_id}"}, indent=2) + "\n")
+    print(green(f"default  {engine}/{provider_id}"))
+    print(dim(f"  wrote {DEFAULT}"))
+    print(dim(f"  start it with: local-llm code   (or: local-llm up {engine} {m.name})"))
     return 0
 
 
@@ -2282,6 +2410,7 @@ def main() -> int:
   local-llm up omlx
   local-llm down all
   local-llm sync                                      # after switching models
+  local-llm use inkling                              # persist the default for sync/code
   local-llm tui                                       # live dashboard, s/m/l/r/q
   local-llm bench omlx qwen3-coder --runs 3            # prefill + decode, per engine
   opencode                                            # TUI, uses config model
@@ -2322,6 +2451,10 @@ the app first (--keep-app / --force leave it open). One control surface.
 
     p = sub.add_parser("sync", help="rebuild ~/.config/opencode/opencode.json providers")
     p.set_defaults(func=cmd_sync)
+
+    p = sub.add_parser("use", help="persist the default model for sync/code")
+    p.add_argument("model", help="alias (qwen, inkling, flint, gemma, raon), substring, path, or <engine>/<model>")
+    p.set_defaults(func=cmd_use)
 
     p = sub.add_parser("openui", help="install the OpenUI Lang skill for generative UI")
     p.add_argument("openui_action", nargs="?", default="status",

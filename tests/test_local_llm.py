@@ -1,5 +1,6 @@
 """Behavioral tests for local-llm. No server, no real HOME: see conftest."""
 import json
+import types
 
 import pytest
 
@@ -458,3 +459,101 @@ def test_up_lmstudio_does_not_reload_an_already_loaded_model(llm, monkeypatch, t
 
     assert llm.up_lmstudio([m], "B", None) == 0
     assert not [a for a in calls if a[:2] in (["lms", "load"], ["lms", "unload"])]
+
+
+# ------------------------------------------------------------------ use
+def test_use_persist_roundtrip(llm, capsys):
+    mkmod(llm, "Inkling-2-Mini-MTPLX-Bare-Speed-FP16", pack=True, org="Youssofal")
+    assert llm.cmd_use(types.SimpleNamespace(model="inkling")) == 0
+    assert json.loads(llm.DEFAULT.read_text())["model"] == \
+        "mtplx/mtplx-inkling-2-mini-bare-speed-fp16"
+    assert llm.read_default() == ("mtplx", "mtplx-inkling-2-mini-bare-speed-fp16")
+    assert "mtplx/mtplx-inkling-2-mini-bare-speed-fp16" in capsys.readouterr().out
+
+
+def test_use_alias_resolution(llm):
+    models = [
+        M(llm, "Acme/Qwen3.8-27B-MTPLX-Optimized-Speed-FP16",
+          "Qwen3.8-27B-MTPLX-Optimized-Speed-FP16", "/p/q", "lmstudio",
+          engine="mtplx"),
+        M(llm, "Acme/Inkling-2-Mini-MTPLX-Bare-Speed-FP16",
+          "Inkling-2-Mini-MTPLX-Bare-Speed-FP16", "/p/i", "lmstudio",
+          engine="mtplx"),
+        M(llm, "Acme/Flint-9B-it", "Flint-9B-it", "/p/f", "lmstudio",
+          engine="omlx"),
+        M(llm, "Acme/Gemma-4-31B-it", "Gemma-4-31B-it", "/p/g", "lmstudio",
+          engine="omlx"),
+        M(llm, "Acme/Raon-8B", "Raon-8B", "/p/r", "lmstudio",
+          engine="omlx"),
+    ]
+    assert llm.resolve_model_arg(models, "qwen")[0] is models[0]
+    assert llm.resolve_model_arg(models, "inkling")[0] is models[1]
+    assert llm.resolve_model_arg(models, "flint")[0] is models[2]
+    assert llm.resolve_model_arg(models, "gemma")[0] is models[3]
+    assert llm.resolve_model_arg(models, "raon")[0] is models[4]
+
+
+def test_use_ambiguous_refusal(llm, capsys):
+    mkmod(llm, "Twin-A")
+    mkmod(llm, "Twin-B")
+    assert llm.cmd_use(types.SimpleNamespace(model="twin")) == 1
+    out = capsys.readouterr().out
+    assert "'twin' is ambiguous (2 models):" in out
+    assert "omlx/Twin-A" in out and "omlx/Twin-B" in out
+    assert not llm.DEFAULT.exists()
+
+
+def test_use_explicit_engine_prefix(llm):
+    mkmod(llm, "Plain-1B")
+    mkmod(llm, "SomePack", pack=True)
+    assert llm.cmd_use(types.SimpleNamespace(model="omlx/Plain-1B")) == 0
+    assert json.loads(llm.DEFAULT.read_text())["model"] == "omlx/Plain-1B"
+    assert llm.cmd_use(types.SimpleNamespace(model="omlx/SomePack")) == 1
+    # refusal must not overwrite the persisted default
+    assert json.loads(llm.DEFAULT.read_text())["model"] == "omlx/Plain-1B"
+
+
+def test_read_default_tolerates_bad_values(llm):
+    assert llm.read_default() is None
+    llm.ensure_dirs()
+    llm.DEFAULT.write_text("not json")
+    assert llm.read_default() is None
+    llm.DEFAULT.write_text(json.dumps({"model": "no-slash"}))
+    assert llm.read_default() is None
+    llm.DEFAULT.write_text(json.dumps({"model": "omlx/Ok"}))
+    assert llm.read_default() == ("omlx", "Ok")
+
+
+def test_sync_default_wins_primary(llm):
+    mkmod(llm, "DefaultModel", ctx=65536)
+    llm.ensure_dirs()
+    llm.DEFAULT.write_text(json.dumps({"model": "omlx/DefaultModel"}, indent=2) + "\n")
+    _write_config(llm, {"model": "omlx/Other"})
+    assert llm.cmd_sync(None) == 0
+    cfg = json.loads(llm.CONFIG.read_text())
+    assert cfg["model"] == "omlx/DefaultModel"
+
+
+def test_sync_live_mtplx_wins_over_default(llm, monkeypatch):
+    mkmod(llm, "Qwen3.8-27B-MTPLX-Optimized-Speed-FP16", arch="Qwen3NextForCausalLM",
+          ctx=262144, pack=True, org="Youssofal")
+    mkmod(llm, "DefaultModel", ctx=65536)
+    llm.ensure_dirs()
+    llm.DEFAULT.write_text(json.dumps({"model": "omlx/DefaultModel"}, indent=2) + "\n")
+    _write_config(llm, {"model": "omlx/DefaultModel"})
+    monkeypatch.setattr(llm, "healthy", lambda engine, timeout=1.5: engine == "mtplx")
+    monkeypatch.setattr(
+        llm, "served_models",
+        lambda engine: [{"id": "mtplx-qwen38-27b-optimized-speed-fp16",
+                         "max_model_len": 753664}] if engine == "mtplx" else [])
+    assert llm.cmd_sync(None) == 0
+    cfg = json.loads(llm.CONFIG.read_text())
+    assert cfg["model"] == "mtplx/mtplx-qwen38-27b-optimized-speed-fp16"
+
+
+def test_sync_missing_default_keeps_config(llm):
+    mkmod(llm, "PlainE4B", ctx=65536)
+    _write_config(llm, {"model": "omlx/PlainE4B"})
+    assert llm.cmd_sync(None) == 0
+    cfg = json.loads(llm.CONFIG.read_text())
+    assert cfg["model"] == "omlx/PlainE4B"
