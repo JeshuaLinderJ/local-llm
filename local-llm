@@ -9,7 +9,7 @@ Engines and ports:
     lmstudio    1234    LM Studio headless server (lms)
     ollama      11434   GGUF (importable)
 
-Commands: list | up | down | status | tui | sync | use | code | openui | bench | logs | doctor | env
+Commands: list | up | down | status | tui | sync | use | code | openui | bench | logs | doctor | env | supervise | unsupervise
 Everything is terminal-only; no GUI is ever opened.
 """
 
@@ -29,6 +29,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from xml.sax.saxutils import escape
 from pathlib import Path
 
 __version__ = "1.2.0"
@@ -88,6 +89,14 @@ MODEL_ROOTS = [
     ("hf", HOME / ".cache/huggingface/hub"),
     ("rapid-mlx", HOME / ".rapid-mlx/models"),
 ]
+
+# Supervisor (Phase 1.4): a launchd agent that keeps one engine alive.
+SUPERVISOR_LABEL = "com.local-llm.supervisor"
+SUPERVISOR_PLIST = HOME / "Library/LaunchAgents" / f"{SUPERVISOR_LABEL}.plist"
+SUPERVISOR_LOG = LOGS / "supervisor.log"
+SUPERVISOR_LIMIT = 1_000_000  # 1 MB
+BACKOFF = (5, 10, 20, 40, 60)
+HEAVY_BYTES = 15 * 1024**3
 
 
 # ---------------------------------------------------------------- utilities
@@ -330,6 +339,117 @@ def port_owner(port: int) -> str | None:
     if not lines:
         return None
     return " ".join(lines[0].split()[:2])
+
+
+# ------------------------------------------------------------ Supervisor
+def backoff_delay(attempt: int) -> int:
+    return BACKOFF[min(max(attempt, 0), len(BACKOFF) - 1)]
+
+
+def rotate_log(path, limit: int = SUPERVISOR_LIMIT) -> bool:
+    """Replace `path` with `<name>.1` once it is at least `limit` bytes."""
+    p = Path(path)
+    try:
+        if p.stat().st_size < limit:
+            return False
+        p.replace(p.with_name(p.name + ".1"))
+        return True
+    except OSError:
+        return False
+
+
+def log_supervisor(msg: str, path=None, limit: int | None = None) -> None:
+    p = Path(path) if path is not None else SUPERVISOR_LOG
+    lim = SUPERVISOR_LIMIT if limit is None else limit
+    rotate_log(p, lim)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p, "a") as fh:
+        fh.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {msg}\n")
+
+
+def heavy_engine_resident(exclude: str, models: list[Model] | None = None) -> str | None:
+    """Any other healthy engine holding a heavy model, as a description, or None.
+
+    Never raises: an unreachable engine, an unmatched id, or a missing
+    inventory entry is skipped.
+    """
+    try:
+        if models is None:
+            models = scan_models()
+        for engine in ENGINES:
+            if engine == exclude:
+                continue
+            try:
+                if not healthy(engine):
+                    continue
+                ids = live_model_ids(engine)
+            except Exception:
+                continue
+            for mid in ids:
+                needle = str(mid).strip().lower()
+                if not needle:
+                    continue
+                for m in models:
+                    if needle in (m.name.lower(), m.repo.lower(),
+                                  model_provider_id(m).lower()):
+                        if m.size >= HEAVY_BYTES:
+                            return f"{engine} ({m.name}, {human(m.size)})"
+                        break
+        return None
+    except Exception:
+        return None
+
+
+def supervisor_plist(engine: str, model_name: str) -> str:
+    args = [sys.executable, str(Path(__file__).resolve()), "supervise", "--run",
+            "--engine", engine, "--model", model_name]
+    args_xml = "".join(f"        <string>{escape(str(a))}</string>\n" for a in args)
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+        '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+        '<plist version="1.0">\n<dict>\n'
+        f'    <key>Label</key>\n    <string>{escape(SUPERVISOR_LABEL)}</string>\n'
+        '    <key>ProgramArguments</key>\n    <array>\n'
+        f'{args_xml}    </array>\n'
+        '    <key>RunAtLoad</key>\n    <true/>\n'
+        '    <key>KeepAlive</key>\n    <false/>\n'
+        f'    <key>WorkingDirectory</key>\n    <string>{escape(str(HOME))}</string>\n'
+        f'    <key>StandardOutPath</key>\n    <string>{escape(str(SUPERVISOR_LOG))}</string>\n'
+        f'    <key>StandardErrorPath</key>\n    <string>{escape(str(SUPERVISOR_LOG))}</string>\n'
+        '    <key>ProcessType</key>\n    <string>Background</string>\n'
+        '</dict>\n</plist>\n'
+    )
+
+
+def supervise_loop(engine: str, model_name: str, poll: int = 10) -> None:
+    log_supervisor(f"supervising {engine} {model_name}")
+    attempt = 0
+    while True:
+        if healthy(engine):
+            attempt = 0
+            time.sleep(poll)
+            continue
+        desc = heavy_engine_resident(engine)
+        if desc:
+            log_supervisor(f"refusing restart: {desc} resident")
+            time.sleep(backoff_delay(attempt))
+            attempt += 1
+            continue
+        if attempt > 0:
+            log_supervisor(f"retry {engine} {model_name} (attempt {attempt})")
+            time.sleep(backoff_delay(attempt))
+        log_supervisor(f"restart {engine} {model_name}")
+        if engine == "mtplx":
+            rc = UP[engine](scan_models(), model_name, None, keep_app=False)
+        else:
+            rc = UP[engine](scan_models(), model_name, None)
+        if rc == 0:
+            log_supervisor(f"restarted {engine} {model_name}")
+            attempt = 0
+        else:
+            attempt += 1
+        time.sleep(poll)
 
 
 # ---------------------------------------------------------------- inventory
@@ -2595,6 +2715,69 @@ def cmd_env(args) -> int:
     return 0
 
 
+# ------------------------------------------------------------- supervisor
+def _resolve_supervise_target(models, args):
+    """-> (engine, model, error message). Exactly one of (model, error) is set."""
+    if getattr(args, "model", None):
+        m, err = resolve_model_arg(models, args.model)
+        if m is None:
+            return None, None, (err if err else f"no model matches '{args.model}'")
+        return m.engine, m, None
+    if getattr(args, "engine", None):
+        engine = engine_for(args.engine)
+        if not engine:
+            return None, None, f"Unknown engine '{args.engine}'. Choose: {', '.join(ENGINES)}"
+        m = default_model(models, engine)
+        if m is None:
+            return None, None, f"No cached model for engine '{engine}'."
+        return engine, m, None
+    m = selected_model(models)
+    if m is None:
+        return None, None, ("no default model — run: local-llm use <alias>, or pass "
+                            "--model / --engine")
+    return m.engine, m, None
+
+
+def cmd_supervise(args) -> int:
+    models = scan_models()
+    engine, m, err = _resolve_supervise_target(models, args)
+    if err:
+        print(red(err))
+        return 1
+    engine = engine or m.engine
+    if bool(getattr(args, "dry_run", False)):
+        print(supervisor_plist(engine, m.name))
+        return 0
+    if bool(getattr(args, "run", False)):
+        supervise_loop(engine, m.name)
+        return 0
+    SUPERVISOR_PLIST.parent.mkdir(parents=True, exist_ok=True)
+    SUPERVISOR_PLIST.write_text(supervisor_plist(engine, m.name))
+    uid = os.getuid()
+    run(["launchctl", "bootout", f"gui/{uid}", str(SUPERVISOR_PLIST)])
+    r = run(["launchctl", "bootstrap", f"gui/{uid}", str(SUPERVISOR_PLIST)])
+    if r.returncode != 0:
+        detail = (r.stderr or r.stdout or "unknown error").strip()
+        print(red(f"launchctl bootstrap failed: {detail}"), file=sys.stderr)
+        return 1
+    print(f"supervisor plist: {SUPERVISOR_PLIST}")
+    print("supervisor loaded — it will restart the engine on crash")
+    return 0
+
+
+def cmd_unsupervise(args) -> int:
+    uid = os.getuid()
+    run(["launchctl", "bootout", f"gui/{uid}", str(SUPERVISOR_PLIST)])
+    try:
+        SUPERVISOR_PLIST.unlink()
+        print(f"unsupervised: removed {SUPERVISOR_PLIST}")
+    except FileNotFoundError:
+        print(f"unsupervised: {SUPERVISOR_PLIST} not present")
+    except OSError as exc:
+        print(f"unsupervised: could not remove {SUPERVISOR_PLIST}: {exc}")
+    return 0
+
+
 # ---------------------------------------------------------------- main
 def main() -> int:
     parser = argparse.ArgumentParser(
@@ -2616,6 +2799,9 @@ def main() -> int:
   local-llm bench omlx qwen3-coder --runs 3            # prefill + decode, per engine
   opencode                                            # TUI, uses config model
   opencode run -m mtplx/mtplx-qwen38-27b-optimized-speed-fp16 "hello"
+  local-llm supervise --dry-run                       # print the supervisor plist
+  local-llm supervise --engine mtplx                  # install the launchd supervisor
+  local-llm unsupervise                                # remove the supervisor
 
 MTPLX.app shows 'Stopped' for any server it did not launch, so up/down close
 the app first (--keep-app / --force leave it open). One control surface.
@@ -2703,6 +2889,20 @@ the app first (--keep-app / --force leave it open). One control surface.
 
     p = sub.add_parser("env", help="print local endpoint URLs")
     p.set_defaults(func=cmd_env)
+
+    p = sub.add_parser("supervise", help="install a launchd supervisor that restarts the engine on crash")
+    p.add_argument("--engine", default=None,
+                   help="engine alias (mtplx | rapid-mlx | omlx | mlx | lmstudio | ollama)")
+    p.add_argument("--model", default=None,
+                   help="model name, repo id, or path")
+    p.add_argument("--dry-run", dest="dry_run", action="store_true",
+                   help="print the supervisor plist and exit")
+    p.add_argument("--run", dest="run", action="store_true",
+                   help="run the supervisor loop in the foreground instead of installing")
+    p.set_defaults(func=cmd_supervise)
+
+    p = sub.add_parser("unsupervise", help="remove the launchd supervisor (never stops a model)")
+    p.set_defaults(func=cmd_unsupervise)
 
     args = parser.parse_args()
     if not getattr(args, "cmd", None):

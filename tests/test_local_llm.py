@@ -751,3 +751,113 @@ def test_doctor_non_strict_unchanged(llm, monkeypatch, capsys):
     monkeypatch.setattr(llm, "port_owner", lambda port: None)
     assert llm.cmd_doctor(types.SimpleNamespace(strict=False)) == 0
     assert "engines" in capsys.readouterr().out
+
+
+# -------------------------------------------------------------- Supervisor
+import subprocess
+import types
+from pathlib import Path
+from xml.etree import ElementTree
+
+
+def test_supervisor_plist_content(llm):
+    xml = llm.supervisor_plist("mtplx", "Qwen3.8-27B-MTPLX-Optimized-Speed-FP16")
+    tree = ElementTree.fromstring(xml)
+    assert tree.tag == "plist"
+    body = ElementTree.tostring(tree).decode()
+    assert "com.local-llm.supervisor" in body
+    assert "supervise" in body
+    assert "--run" in body
+    assert "mtplx" in body
+    assert "Qwen3.8-27B-MTPLX-Optimized-Speed-FP16" in body
+    assert "RunAtLoad" in body
+    assert str(llm.SUPERVISOR_LOG) in body
+
+
+def test_backoff_delay_sequence(llm):
+    assert [llm.backoff_delay(i) for i in range(7)] == [5, 10, 20, 40, 60, 60, 60]
+
+
+def test_heavy_engine_resident_guard(llm, monkeypatch):
+    big = M(llm, "Acme/Big", "Big", "/b", "lmstudio", size=20 * 1024**3, engine="omlx")
+    small = M(llm, "Acme/Small", "Small", "/s", "lmstudio", size=1 * 1024**3, engine="omlx")
+    monkeypatch.setattr(llm, "healthy", lambda engine, timeout=1.5: engine == "omlx")
+    monkeypatch.setattr(llm, "live_model_ids",
+                        lambda engine: ["Big"] if engine == "omlx" else [])
+    desc = llm.heavy_engine_resident("mtplx", [big, small])
+    assert desc is not None and desc.startswith("omlx (Big") and desc.endswith("20.0GB)")
+    # a 1 GB model is not heavy
+    monkeypatch.setattr(llm, "live_model_ids",
+                        lambda engine: ["Small"] if engine == "omlx" else [])
+    assert llm.heavy_engine_resident("mtplx", [big, small]) is None
+    # the excluded engine is never scanned
+    monkeypatch.setattr(llm, "live_model_ids",
+                        lambda engine: ["Big"] if engine == "omlx" else [])
+    assert llm.heavy_engine_resident("omlx", [big, small]) is None
+
+
+def test_log_supervisor_rotates_at_limit(llm, tmp_path):
+    p = tmp_path / "supervisor.log"
+    llm.log_supervisor("first", path=p, limit=10)
+    llm.log_supervisor("second", path=p, limit=10)
+    rot = p.with_name("supervisor.log.1")
+    assert rot.exists()
+    assert "first" in rot.read_text()
+    assert "second" in p.read_text()
+    assert "first" not in p.read_text()
+
+
+def test_supervise_dry_run_writes_nothing(llm, tmp_path, capsys, monkeypatch):
+    mkmod(llm, "PACK-NAME", pack=True)
+    plist = tmp_path / "supervisor.plist"
+    monkeypatch.setattr(llm, "SUPERVISOR_PLIST", plist)
+    rc = llm.cmd_supervise(types.SimpleNamespace(engine="mtplx", model="PACK-NAME",
+                                                 dry_run=True, run=False))
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert not plist.exists()
+    assert "ProgramArguments" in out
+
+
+def test_supervise_install_writes_plist_and_bootstraps(llm, tmp_path, monkeypatch):
+    mkmod(llm, "PACK-NAME", pack=True)
+    plist = tmp_path / "supervisor.plist"
+    monkeypatch.setattr(llm, "SUPERVISOR_PLIST", plist)
+    calls = []
+
+    def fake_run(cmd, *a, **kw):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(llm, "run", fake_run)
+    rc = llm.cmd_supervise(types.SimpleNamespace(engine="mtplx", model="PACK-NAME",
+                                                 dry_run=False, run=False))
+    assert rc == 0
+    assert plist.exists()
+    boot = [c for c in calls if "bootstrap" in c]
+    assert boot, "expected a launchctl bootstrap call"
+    assert any("bootout" in c for c in calls), "expected a bootout before bootstrap"
+
+
+def test_unsupervise_bootout_and_removes_plist(llm, tmp_path, monkeypatch):
+    plist = tmp_path / "supervisor.plist"
+    monkeypatch.setattr(llm, "SUPERVISOR_PLIST", plist)
+    plist.parent.mkdir(parents=True, exist_ok=True)
+    plist.write_text("plist")
+    calls = []
+
+    def fake_run(cmd, *a, **kw):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(llm, "run", fake_run)
+    touched = []
+    monkeypatch.setattr(llm, "stop_engine", lambda *a, **k: touched.append("stop_engine"))
+    monkeypatch.setattr(llm, "quit_mtplx_app", lambda *a, **k: touched.append("quit_mtplx_app"))
+    monkeypatch.setattr(llm, "spawn", lambda *a, **k: touched.append("spawn"))
+
+    rc = llm.cmd_unsupervise(types.SimpleNamespace())
+    assert rc == 0
+    assert not plist.exists()
+    assert any("bootout" in c for c in calls)
+    assert touched == []
