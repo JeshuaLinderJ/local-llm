@@ -9,7 +9,7 @@ Engines and ports:
     lmstudio    1234    LM Studio headless server (lms)
     ollama      11434   GGUF (importable)
 
-Commands: list | up | down | status | tui | sync | use | code | openui | bench | logs | doctor | env | supervise | unsupervise
+Commands: list | up | down | status | tui | sync | use | code | openui | bench | stats | logs | doctor | env | supervise | unsupervise
 Everything is terminal-only; no GUI is ever opened.
 """
 
@@ -30,6 +30,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from xml.sax.saxutils import escape
+from datetime import datetime
 from pathlib import Path
 
 __version__ = "1.3.0"
@@ -2434,6 +2435,223 @@ def cmd_bench(args) -> int:
     return 1 if error else 0
 
 
+# --------------------------------------------------------------------- stats
+_STATS_METRICS = ("decode_tok_s", "prefill_tok_s", "ttft_s", "request_elapsed_s")
+_THERMAL_RANK = {"nominal": 0, "fair": 1, "serious": 2, "critical": 3}
+_ERROR_FINISH = {"error", "abort", "aborted", "timeout"}
+_SINCE_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+STATS_TAIL_BYTES = 16 * 1024 * 1024
+
+
+def stats_paths() -> list[Path]:
+    """Request-log then flight-log paths for the MTPLX engine (port from ENGINES)."""
+    port = ENGINES["mtplx"]["port"]
+    return [HOME / f".mtplx/logs/request-log-{port}.jsonl",
+            HOME / f".mtplx/metrics/flight-{port}.jsonl"]
+
+
+def _is_num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _tail_jsonl(path: Path, max_bytes: int = STATS_TAIL_BYTES):
+    """Yield every JSON object in the tail of `path`; never raises.
+
+    Missing/unreadable files yield nothing; torn and malformed lines are skipped.
+    """
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            if size > max_bytes:
+                fh.seek(size - max_bytes)
+                fh.readline()  # discard the first partial line
+            for raw in fh:
+                try:
+                    obj = json.loads(raw)
+                except Exception:
+                    continue
+                if isinstance(obj, dict):
+                    yield obj
+    except OSError:
+        return
+
+
+def load_stats_rows(since: float | None = None):
+    """(source path, rows) from the request log, falling back to flight end events.
+
+    `since` is an epoch timestamp; rows whose ts is missing or smaller are skipped.
+    Returns (None, []) when neither source yields a row.
+    """
+    for i, path in enumerate(stats_paths()):
+        rows: list[dict] = []
+        for obj in _tail_jsonl(path):
+            if i == 0:
+                row = obj
+            else:
+                if obj.get("ev") != "end":
+                    continue
+                row = {
+                    "logged_at_s": obj.get("ts"),
+                    "request_elapsed_s": obj.get("elapsed_s"),
+                    "decode_tok_s": obj.get("decode_tok_s"),
+                    "ttft_s": obj.get("ttft_s"),
+                    "thermal_pressure_max": obj.get("thermal_pressure_max"),
+                    "prompt_tokens": obj.get("prompt_tokens"),
+                    "completion_tokens": obj.get("completion_tokens"),
+                    "finish_reason": obj.get("reason"),
+                    "cancelled": obj.get("cancelled"),
+                }
+            if since is not None:
+                ts = row.get("logged_at_s") or row.get("completed_at_s")
+                if not _is_num(ts) or ts < since:
+                    continue
+            rows.append(row)
+        if rows:
+            return path, rows
+    return None, []
+
+
+def parse_since(value: str, now: float | None = None) -> float:
+    """Parse a since window ('7d', '24h', a date) into an epoch timestamp."""
+    now = time.time() if now is None else now
+    value = value.strip()
+    m = re.fullmatch(r"(\d+)([smhdw])", value)
+    if m:
+        return now - int(m.group(1)) * _SINCE_SECONDS[m.group(2)]
+    return datetime.fromisoformat(value).timestamp()
+
+
+def percentile(values: list[float], q: float):
+    """Linear-interpolation percentile; None on empty input."""
+    if not values:
+        return None
+    if len(values) == 1:
+        return float(values[0])
+    s = sorted(float(v) for v in values)
+    pos = q * (len(s) - 1)
+    lo = int(pos)
+    hi = min(lo + 1, len(s) - 1)
+    return s[lo] + (pos - lo) * (s[hi] - s[lo])
+
+
+def stats_summary(rows: list[dict]) -> dict:
+    metrics: dict[str, dict] = {}
+    for name in _STATS_METRICS:
+        vals = [float(r[name]) for r in rows if _is_num(r.get(name))]
+        metrics[name] = ({"n": len(vals),
+                          "median": statistics.median(vals),
+                          "p95": percentile(vals, 0.95),
+                          "min": min(vals),
+                          "max": max(vals)}
+                         if vals else
+                         {"n": 0, "median": None, "p95": None, "min": None, "max": None})
+    errors = 0
+    memory_stops = 0
+    tool_ok = 0
+    tool_total = 0
+    context_caps = 0
+    accepted = 0.0
+    drafted = 0.0
+    for r in rows:
+        fr = r.get("finish_reason")
+        if (isinstance(fr, str) and fr.strip().lower() in _ERROR_FINISH) or r.get("error") or r.get("cancelled"):
+            errors += 1
+        if r.get("memory_stop"):
+            memory_stops += 1
+        v = r.get("tool_parse_success")
+        if isinstance(v, bool):
+            tool_total += 1
+            if v:
+                tool_ok += 1
+        if r.get("context_cap_applied"):
+            context_caps += 1
+        d = r.get("drafted_tokens")
+        if _is_num(d):
+            drafted += d
+        a = r.get("accepted_drafts")
+        if _is_num(a):
+            accepted += a
+    worst = None
+    worst_rank = -1
+    for r in rows:
+        v = r.get("thermal_pressure_max")
+        if isinstance(v, str):
+            rank = _THERMAL_RANK.get(v.strip().lower())
+            if rank is not None and rank > worst_rank:
+                worst_rank = rank
+                worst = v.strip().lower()
+    return {
+        "count": len(rows),
+        "metrics": metrics,
+        "errors": errors,
+        "memory_stops": memory_stops,
+        "acceptance_rate": (accepted / drafted) if drafted > 0 else None,
+        "tool_parse": {"ok": tool_ok, "total": tool_total},
+        "context_caps": context_caps,
+        "thermal_max": worst,
+    }
+
+
+def _fmt_metric(v):
+    return "—" if v is None else f"{v:.1f}"
+
+
+def cmd_stats(args) -> int:
+    since_raw = getattr(args, "since", None)
+    since: float | None = None
+    if since_raw:
+        try:
+            since = parse_since(since_raw)
+        except ValueError as e:
+            print(red(f"stats: bad --since '{since_raw}': {e}"))
+            return 2
+    source, rows = load_stats_rows(since)
+    summary = stats_summary(rows)
+    if getattr(args, "json", False):
+        print(json.dumps({
+            "source": str(source) if source else None,
+            "count": summary["count"],
+            "metrics": summary["metrics"],
+            "errors": summary["errors"],
+            "memory_stops": summary["memory_stops"],
+            "acceptance_rate": summary["acceptance_rate"],
+            "tool_parse": summary["tool_parse"],
+            "context_caps": summary["context_caps"],
+            "thermal_max": summary["thermal_max"],
+            "since": since_raw or None,
+        }, indent=2))
+        return 0
+    if not rows:
+        print("no request rows yet")
+        print(dim(str(stats_paths()[0])))
+        return 0
+    print()
+    print(f"{bold('stats')}  {dim(str(source))}")
+    line = f"requests  {summary['count']}"
+    if since_raw:
+        line += dim(f"   since {since_raw}")
+    print(line)
+    print()
+    print(f"{'':<12}{'n':>4}{'median':>7}{'p95':>7}{'min':>7}{'max':>7}")
+    for label, key in (("decode t/s", "decode_tok_s"),
+                       ("prefill t/s", "prefill_tok_s"),
+                       ("ttft s", "ttft_s"),
+                       ("elapsed s", "request_elapsed_s")):
+        m = summary["metrics"][key]
+        print(f"{label:<12}{m['n']:>4}{_fmt_metric(m['median']):>7}{_fmt_metric(m['p95']):>7}"
+              f"{_fmt_metric(m['min']):>7}{_fmt_metric(m['max']):>7}")
+    print()
+    acc = summary["acceptance_rate"]
+    tool = summary["tool_parse"]
+    acceptance = f"{acc * 100:.1f}%" if acc is not None else "—"
+    tool_parse = f"{tool['ok']}/{tool['total']}" if tool["total"] else "—"
+    thermal = summary["thermal_max"] or "—"
+    print(f"errors {summary['errors']} · memory stops {summary['memory_stops']} · "
+          f"acceptance {acceptance} · tool parse {tool_parse} · "
+          f"thermal max {thermal} · context caps {summary['context_caps']}")
+    return 0
+
+
 def cmd_up(args) -> int:
     engine = engine_for(args.engine)
     if not engine:
@@ -2797,6 +3015,7 @@ def main() -> int:
   local-llm code -- git status                      # opencode run with `git status`
   local-llm tui                                       # live dashboard, s/m/l/r/q
   local-llm bench omlx qwen3-coder --runs 3            # prefill + decode, per engine
+  local-llm stats --since 7d                   # decode/prefill/ttft medians + acceptance
   opencode                                            # TUI, uses config model
   opencode run -m mtplx/mtplx-qwen38-27b-optimized-speed-fp16 "hello"
   local-llm supervise --dry-run                       # print the supervisor plist
@@ -2875,6 +3094,11 @@ the app first (--keep-app / --force leave it open). One control surface.
     p.add_argument("--prompt-file", dest="prompt_file", default=None,
                    help="use this text file instead of the synthetic prompt")
     p.set_defaults(func=cmd_bench)
+
+    p = sub.add_parser("stats", help="summarise request telemetry (decode/prefill/ttft, acceptance, errors)")
+    p.add_argument("--since", default=None, help="7d, 24h, or a date (default: all)")
+    p.add_argument("--json", action="store_true", help="print one JSON object")
+    p.set_defaults(func=cmd_stats)
 
     p = sub.add_parser("logs", help="show an engine log")
     p.add_argument("engine")

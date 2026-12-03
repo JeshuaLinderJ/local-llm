@@ -1,5 +1,6 @@
 """Behavioral tests for local-llm. No server, no real HOME: see conftest."""
 import json
+import time
 import types
 
 import pytest
@@ -861,3 +862,160 @@ def test_unsupervise_bootout_and_removes_plist(llm, tmp_path, monkeypatch):
     assert not plist.exists()
     assert any("bootout" in c for c in calls)
     assert touched == []
+
+
+# ---------------------------------------------------------------------- stats
+def _write_stats_log(path, rows):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+
+
+def _stats_fixture_row(**kw):
+    row = {
+        "logged_at_s": 1000.0,
+        "decode_tok_s": 20.0,
+        "prefill_tok_s": 100.0,
+        "ttft_s": 5.0,
+        "request_elapsed_s": 10.0,
+        "accepted_drafts": 1,
+        "drafted_tokens": 2,
+        "finish_reason": "stop",
+    }
+    row.update(kw)
+    return row
+
+
+def test_stats_summary_fixture_rows(llm):
+    log = llm.HOME / ".mtplx/logs/request-log-8007.jsonl"
+    rows = [
+        _stats_fixture_row(logged_at_s=1000.0, decode_tok_s=20.0, prefill_tok_s=100.0,
+                           ttft_s=5.0, request_elapsed_s=10.0, accepted_drafts=1,
+                           drafted_tokens=2),
+        _stats_fixture_row(logged_at_s=2000.0, decode_tok_s=30.0, prefill_tok_s=None,
+                           ttft_s=6.0, request_elapsed_s=20.0, accepted_drafts=3,
+                           drafted_tokens=4, memory_stop="low_memory"),
+        _stats_fixture_row(logged_at_s=3000.0, decode_tok_s=40.0, prefill_tok_s=200.0,
+                           ttft_s=8.0, request_elapsed_s=30.0, accepted_drafts=5,
+                           drafted_tokens=6, tool_parse_success=True,
+                           context_cap_applied=True, finish_reason="error"),
+        _stats_fixture_row(logged_at_s=4000.0, decode_tok_s=50.0, prefill_tok_s=300.0,
+                           ttft_s=12.0, request_elapsed_s=40.0, accepted_drafts=7,
+                           drafted_tokens=8, tool_parse_success=False,
+                           thermal_pressure_max="fair"),
+    ]
+    _write_stats_log(log, rows)
+    src, loaded = llm.load_stats_rows()
+    assert src == log
+    assert len(loaded) == 4
+    summary = llm.stats_summary(loaded)
+    assert summary["count"] == 4
+    decode = summary["metrics"]["decode_tok_s"]
+    assert decode["n"] == 4
+    assert decode["median"] == pytest.approx(35.0)
+    assert decode["p95"] == pytest.approx(48.5)
+    assert decode["min"] == pytest.approx(20.0)
+    assert decode["max"] == pytest.approx(50.0)
+    assert summary["metrics"]["prefill_tok_s"]["n"] == 3
+    assert summary["metrics"]["prefill_tok_s"]["median"] == pytest.approx(200.0)
+    assert summary["errors"] == 1
+    assert summary["memory_stops"] == 1
+    assert summary["acceptance_rate"] == pytest.approx(16.0 / 20.0)
+    assert summary["tool_parse"] == {"ok": 1, "total": 2}
+    assert summary["context_caps"] == 1
+    assert summary["thermal_max"] == "fair"
+
+
+def test_tail_jsonl_ignores_torn_final_line(llm):
+    log = llm.HOME / ".mtplx/logs/request-log-8007.jsonl"
+    log.parent.mkdir(parents=True)
+    good = json.dumps({"logged_at_s": 1.0, "decode_tok_s": 10.0})
+    log.write_text(good + "\n" + '{"logged_at_s": 2.0, "decode_to')
+    src, rows = llm.load_stats_rows()
+    assert src == log
+    assert len(rows) == 1
+    assert rows[0]["decode_tok_s"] == 10.0
+
+
+def test_tail_jsonl_never_raises_on_missing_file(llm):
+    missing = llm.HOME / ".mtplx/logs/request-log-8007.jsonl"
+    assert list(llm._tail_jsonl(missing)) == []
+
+
+def test_cmd_stats_empty_both_files(llm, capsys):
+    assert llm.cmd_stats(types.SimpleNamespace(since=None, json=False)) == 0
+    out = capsys.readouterr().out
+    assert "no request rows yet" in out
+    assert "request-log-8007.jsonl" in out
+
+
+def test_percentile_linear_interpolation(llm):
+    assert llm.percentile([], 0.95) is None
+    assert llm.percentile([2.5], 0.95) == 2.5
+    assert llm.percentile([1.0, 2.0, 3.0, 4.0], 0.0) == 1.0
+    assert llm.percentile([1.0, 2.0, 3.0, 4.0], 0.95) == pytest.approx(3.85)
+    assert llm.percentile([1.0, 2.0, 3.0, 4.0], 1.0) == 4.0
+
+
+def test_cmd_stats_json_output(llm, capsys):
+    log = llm.HOME / ".mtplx/logs/request-log-8007.jsonl"
+    _write_stats_log(log, [_stats_fixture_row(
+        logged_at_s=1000.0, decode_tok_s=20.0, prefill_tok_s=100.0,
+        ttft_s=5.0, request_elapsed_s=10.0, accepted_drafts=1,
+        drafted_tokens=2)])
+    assert llm.cmd_stats(types.SimpleNamespace(since=None, json=True)) == 0
+    obj = json.loads(capsys.readouterr().out)
+    assert obj["count"] == 1
+    assert obj["metrics"]["decode_tok_s"]["n"] == 1
+    assert obj["errors"] == 0
+    assert obj["acceptance_rate"] == pytest.approx(0.5)
+    assert obj["since"] is None
+
+
+def test_parse_since_and_since_filter(llm):
+    now = time.time()
+    assert llm.parse_since("7d", now=now) == pytest.approx(now - 7 * 86400)
+    assert llm.parse_since("24h", now=now) == pytest.approx(now - 24 * 3600)
+    assert llm.parse_since("2w", now=now) == pytest.approx(now - 2 * 604800)
+    with pytest.raises(ValueError):
+        llm.parse_since("nonsense")
+    log = llm.HOME / ".mtplx/logs/request-log-8007.jsonl"
+    _write_stats_log(log, [
+        _stats_fixture_row(logged_at_s=now - 8 * 86400, decode_tok_s=10.0),
+        _stats_fixture_row(logged_at_s=now - 3600, decode_tok_s=20.0),
+    ])
+    src, rows = llm.load_stats_rows(llm.parse_since("7d", now=now))
+    assert len(rows) == 1
+    assert rows[0]["logged_at_s"] == pytest.approx(now - 3600)
+    src, rows = llm.load_stats_rows(llm.parse_since("24h", now=now))
+    assert len(rows) == 1
+    assert rows[0]["logged_at_s"] == pytest.approx(now - 3600)
+
+
+def test_flight_fallback_maps_end_event(llm):
+    flight = llm.HOME / ".mtplx/metrics/flight-8007.jsonl"
+    _write_stats_log(flight, [
+        {"ev": "begin", "ts": 1.0, "rid": "r1"},
+        {"ev": "end", "ts": 2.0, "rid": "r1", "reason": "stop",
+         "cancelled": False, "elapsed_s": 25.9, "gen": 130,
+         "completion_tokens": 131, "prompt_tokens": 37215,
+         "decode_tok_s": 28.1, "ttft_s": 21.3,
+         "thermal_pressure_max": "nominal"},
+    ])
+    src, rows = llm.load_stats_rows()
+    assert src == flight
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["logged_at_s"] == 2.0
+    assert row["request_elapsed_s"] == 25.9
+    assert row["decode_tok_s"] == 28.1
+    assert row["ttft_s"] == 21.3
+    assert row["prompt_tokens"] == 37215
+    assert row["completion_tokens"] == 131
+    assert row["finish_reason"] == "stop"
+    assert row["cancelled"] is False
+
+
+def test_cmd_stats_bad_since_returns_2(llm, capsys):
+    assert llm.cmd_stats(types.SimpleNamespace(since="nonsense", json=False)) == 2
+    out = capsys.readouterr().out
+    assert "bad --since" in out
