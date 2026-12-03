@@ -20,7 +20,7 @@ Python 3.12 (verified 3.12.9). Place the repo anywhere, then:
 cd ~/development/local-llm
 chmod +x local-llm
 ln -s "$PWD/local-llm" ~/.local/bin/local-llm
-local-llm --version                    # e.g. local-llm 1.2.0
+local-llm --version                    # e.g. local-llm 1.3.0
 ```
 
 The `~/.local/bin` directory must be on your `PATH`. Optional, for `local-llm tui`:

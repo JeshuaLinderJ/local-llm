@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.3.0 — 2026-12-03 (daily driver: use, code, strict doctor, supervisor)
+
+Phase 1 of the completion plan. Four new commands and a README; `local-llm` is
+still one stdlib-only file, and nothing here changes how engines start.
+
+- `local-llm use <alias>` resolves an alias, substring, path or
+  `<engine>/<model>` to exactly one servable inventory entry, refuses an
+  ambiguous match with the candidate list, and writes
+  `~/.local/state/local-llm/default.json` with the provider-visible id.
+- `local-llm sync` now prefers that persisted default, but a different live
+  MTPLX model still wins because the server cannot hot-swap.
+- `local-llm code [--model] [--keep] [--dry-run] [-- task...]` resolves the
+  default, starts the engine only when the model is not already live, syncs
+  once, and `exec`s the OpenCode TUI or `opencode run` with the served id.
+  `--dry-run` prints engine, model, sync target and argv without starting
+  anything.
+- `local-llm doctor --strict` runs four required checks (mtplx, opencode,
+  config JSON, primary model present in its provider) and six optional ones,
+  prints only failures plus a pass count, and exits 1 on a required failure.
+- `local-llm supervise` installs a launchd agent that restarts one engine on
+  crash, with a 5/10/20/40/60 s backoff, 1 MB log rotation, and a guard that
+  refuses to start a heavy model while another engine holds one. `--dry-run`
+  prints the plist; `--run` is the foreground loop; `unsupervise` removes the
+  agent and never touches a model.
+- `README.md`: install, every command and flag, engine/port routing, the
+  default-model and telemetry provenance rules, and troubleshooting.
+- Tests: 31 new (105 total), all stubbed: no engine, network, launchctl or
+  `exec` is invoked.
+
 ## 1.2.0 — 2026-12-03 (`local-llm tui`)
 
 One dashboard over the existing supervisor. No config file, no settings screen,
