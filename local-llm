@@ -2389,7 +2389,95 @@ def cmd_logs(args) -> int:
     return 0
 
 
+def _config_primary(cfg):
+    """The configured primary model as (provider, model id), or None."""
+    if not isinstance(cfg, dict):
+        return None
+    cur = cfg.get("model")
+    if isinstance(cur, dict):
+        if not cur.get("providerID") or not cur.get("model"):
+            return None
+        cur = f"{cur.get('providerID')}/{cur.get('model')}"
+    if not isinstance(cur, str) or not cur:
+        return None
+    prov, sep, mid = cur.partition("/")
+    if not sep or not prov or not mid:
+        return None
+    return (prov, mid)
+
+
+def strict_doctor() -> int:
+    """Compact required/optional health check. Prints failures + summary only."""
+    try:
+        parsed = json.loads(CONFIG.read_text())
+        cfg = parsed if isinstance(parsed, dict) else None
+        cfg_err = None if isinstance(parsed, dict) else "not a JSON object"
+    except Exception as exc:
+        cfg = None
+        cfg_err = str(exc)
+
+    checks: list[tuple[str, bool, str, bool]] = []
+
+    mtplx = mtplx_bin()
+    checks.append(("mtplx binary", bool(mtplx),
+                   mtplx or "install MTPLX.app or: brew install youssofal/mtplx/mtplx",
+                   True))
+    opencode = have("opencode")
+    checks.append(("opencode binary", bool(opencode),
+                   opencode or "install opencode", True))
+    checks.append(("opencode config", cfg is not None,
+                   str(CONFIG) if cfg is not None else cfg_err, True))
+
+    primary = _config_primary(cfg)
+    if primary is None:
+        checks.append(("primary model", False, "no model set", True))
+    else:
+        prov, mid = primary
+        models = None
+        if isinstance(cfg, dict):
+            providers = cfg.get("providers")
+            if isinstance(providers, dict):
+                entry = providers.get(prov)
+                if isinstance(entry, dict):
+                    models = entry.get("models")
+        ok = isinstance(models, dict) and mid in models
+        checks.append(("primary model", ok, f"{prov}/{mid}", True))
+
+    for label, binary in (("rapid-mlx", "rapid-mlx"), ("omlx", "omlx"),
+                          ("mlx_lm.server", "mlx_lm.server"), ("lms", "lms"),
+                          ("ollama", "ollama")):
+        p = have(binary)
+        checks.append((label, bool(p), p or "not on PATH", False))
+    try:
+        import importlib.util
+        textual_ok = importlib.util.find_spec("textual") is not None
+    except Exception:
+        textual_ok = False
+    checks.append(("textual", textual_ok,
+                   "installed" if textual_ok else "not installed", False))
+
+    for label, ok, detail, required in checks:
+        if ok:
+            continue
+        if required:
+            print(red(f"  FAIL  {label}: {detail}"))
+        else:
+            print(dim(f"  opt   {label}: {detail}"))
+
+    required = [c for c in checks if c[3]]
+    optional = [c for c in checks if not c[3]]
+    print(f"{sum(1 for c in required if c[1])}/{len(required)} required checks passed")
+    print(f"{sum(1 for c in optional if c[1])}/{len(optional)} optional available")
+
+    if any(not c[1] for c in required):
+        return 1
+    print(green("all required checks passed"))
+    return 0
+
+
 def cmd_doctor(args) -> int:
+    if getattr(args, "strict", False):
+        return strict_doctor()
     print(bold("engines"))
     checks = [
         ("rapid-mlx", "rapid-mlx", ["--version"]),
@@ -2609,6 +2697,8 @@ the app first (--keep-app / --force leave it open). One control surface.
     p.set_defaults(func=cmd_logs)
 
     p = sub.add_parser("doctor", help="check binaries, ports and versions")
+    p.add_argument("--strict", action="store_true",
+                   help="compact required/optional check: print only failures + summary")
     p.set_defaults(func=cmd_doctor)
 
     p = sub.add_parser("env", help="print local endpoint URLs")

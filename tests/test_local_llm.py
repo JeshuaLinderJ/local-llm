@@ -692,3 +692,62 @@ def test_code_stops_when_sync_fails(llm, monkeypatch):
     args = types.SimpleNamespace(model="inkling", keep=False, dry_run=False, task=[])
     assert llm.cmd_code(args) == 1
     assert execd == []
+
+
+# ------------------------------------------------------------------- doctor
+def _write_valid_config(mod):
+    _write_config(mod, {"model": "omlx/Tiny",
+                        "providers": {"omlx": {"models": {"Tiny": {}}}}})
+
+
+def test_doctor_strict_all_ok(llm, monkeypatch):
+    monkeypatch.setattr(llm, "mtplx_bin", lambda: "/bin/mtplx")
+    monkeypatch.setattr(llm, "have", lambda name: f"/bin/{name}")
+    _write_valid_config(llm)
+    assert llm.cmd_doctor(types.SimpleNamespace(strict=True)) == 0
+
+
+def test_doctor_strict_required_mtplx_missing(llm, monkeypatch):
+    monkeypatch.setattr(llm, "mtplx_bin", lambda: None)
+    monkeypatch.setattr(llm, "have", lambda name: f"/bin/{name}")
+    _write_valid_config(llm)
+    assert llm.cmd_doctor(types.SimpleNamespace(strict=True)) == 1
+
+
+def test_doctor_strict_required_opencode_missing(llm, monkeypatch):
+    monkeypatch.setattr(llm, "mtplx_bin", lambda: "/bin/mtplx")
+    monkeypatch.setattr(llm, "have",
+                        lambda name: None if name == "opencode" else f"/bin/{name}")
+    _write_valid_config(llm)
+    assert llm.cmd_doctor(types.SimpleNamespace(strict=True)) == 1
+
+
+def test_doctor_strict_required_config_invalid(llm, monkeypatch):
+    monkeypatch.setattr(llm, "mtplx_bin", lambda: "/bin/mtplx")
+    monkeypatch.setattr(llm, "have", lambda name: f"/bin/{name}")
+    llm.CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    llm.CONFIG.write_text("not json")
+    assert llm.cmd_doctor(types.SimpleNamespace(strict=True)) == 1
+
+
+def test_doctor_strict_required_model_absent(llm, monkeypatch):
+    monkeypatch.setattr(llm, "mtplx_bin", lambda: "/bin/mtplx")
+    monkeypatch.setattr(llm, "have", lambda name: f"/bin/{name}")
+    _write_config(llm, {"model": "omlx/Nope",
+                        "providers": {"omlx": {"models": {"Tiny": {}}}}})
+    assert llm.cmd_doctor(types.SimpleNamespace(strict=True)) == 1
+
+
+def test_doctor_strict_optional_failure_ok(llm, monkeypatch):
+    monkeypatch.setattr(llm, "mtplx_bin", lambda: "/bin/mtplx")
+    monkeypatch.setattr(llm, "have",
+                        lambda name: None if name == "ollama" else f"/bin/{name}")
+    _write_valid_config(llm)
+    assert llm.cmd_doctor(types.SimpleNamespace(strict=True)) == 0
+
+
+def test_doctor_non_strict_unchanged(llm, monkeypatch, capsys):
+    monkeypatch.setattr(llm, "have", lambda name: None)
+    monkeypatch.setattr(llm, "port_owner", lambda port: None)
+    assert llm.cmd_doctor(types.SimpleNamespace(strict=False)) == 0
+    assert "engines" in capsys.readouterr().out
