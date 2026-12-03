@@ -9,7 +9,7 @@ Engines and ports:
     lmstudio    1234    LM Studio headless server (lms)
     ollama      11434   GGUF (importable)
 
-Commands: list | up | down | status | tui | sync | use | openui | bench | logs | doctor | env
+Commands: list | up | down | status | tui | sync | use | code | openui | bench | logs | doctor | env
 Everything is terminal-only; no GUI is ever opened.
 """
 
@@ -1714,6 +1714,48 @@ def read_default() -> tuple[str, str] | None:
     return (prov, mid)
 
 
+def model_by_ref(models: list[Model], provider: str, mid: str) -> Model | None:
+    """Resolve a `<engine>/<model id>` reference against the inventory.
+
+    The id is the engine-advertised served id (e.g. the MTPLX slug) when it
+    matches; a raw inventory name falls back to find_model, with the same
+    servability check applied to the result.
+    """
+    eng = engine_for(provider)
+    if not eng:
+        return None
+    for m in models:
+        if model_provider_id(m) == mid and (m.engine == eng or eng in m.also):
+            return m
+    m = find_model(models, eng, mid)
+    if m is None or (m.engine != eng and eng not in m.also):
+        return None
+    return m
+
+
+def selected_model(models: list[Model]) -> Model | None:
+    """The model `code` runs: the persisted default, else the config primary."""
+    default = read_default()
+    if default is not None:
+        m = model_by_ref(models, default[0], default[1])
+        if m is not None:
+            return m
+    try:
+        cfg = json.loads(CONFIG.read_text())
+    except Exception:
+        return None
+    cur = cfg.get("model") if isinstance(cfg, dict) else None
+    if isinstance(cur, dict):
+        cur = f"{cur.get('providerID')}/{cur.get('model')}" \
+            if cur.get("providerID") and cur.get("model") else None
+    if not isinstance(cur, str) or not cur:
+        return None
+    prov, sep, mid = cur.partition("/")
+    if not sep or not prov or not mid:
+        return None
+    return model_by_ref(models, prov, mid)
+
+
 def cmd_use(args) -> int:
     models = scan_models()
     m, err = resolve_model_arg(models, args.model)
@@ -1728,6 +1770,75 @@ def cmd_use(args) -> int:
     print(green(f"default  {engine}/{provider_id}"))
     print(dim(f"  wrote {DEFAULT}"))
     print(dim(f"  start it with: local-llm code   (or: local-llm up {engine} {m.name})"))
+    return 0
+
+
+def cmd_code(args) -> int:
+    models = scan_models()
+    if getattr(args, "model", None):
+        m, err = resolve_model_arg(models, args.model)
+        if m is None or err is not None:
+            print(red(err if err else f"no model matches '{args.model}'"))
+            return 1
+    else:
+        m = selected_model(models)
+        if m is None:
+            print(red("no default model — run: local-llm use <alias>"))
+            return 1
+
+    engine = m.engine
+    ref = f"{engine}/{model_provider_id(m)}"
+    task = list(getattr(args, "task", []) or [])
+    if task and task[0] == "--":
+        task = task[1:]
+    keep = bool(getattr(args, "keep", False))
+    dry = bool(getattr(args, "dry_run", False))
+
+    argv = (["opencode", "run", "--model", ref] + task) if task else ["opencode"]
+
+    if dry:
+        print(f"  engine   {engine}")
+        print(f"  model    {model_provider_id(m)}")
+        print(f"  sync     {CONFIG} — primary will be synced")
+        print(f"  argv     {' '.join(argv)}")
+        return 0
+
+    if healthy(engine) and model_is_live(engine, m):
+        print(dim("already live — attaching"))
+    else:
+        if engine == "mtplx":
+            rc = UP[engine](models, m.name, None, keep_app=keep)
+        else:
+            rc = UP[engine](models, m.name, None)
+        if rc:
+            return rc
+
+    rc = cmd_sync(None)
+    if rc:
+        return rc
+
+    try:
+        cfg = json.loads(CONFIG.read_text())
+    except Exception:
+        cfg = None
+    providers = (cfg or {}).get("providers") or {}
+    models_map = (providers.get(engine) or {}).get("models") or {}
+    if model_provider_id(m) in models_map:
+        picked = model_provider_id(m)
+    elif m.name in models_map:
+        picked = m.name
+    elif models_map:
+        picked = next(iter(models_map))
+    else:
+        picked = model_provider_id(m)
+    ref = f"{engine}/{picked}"
+    argv = (["opencode", "run", "--model", ref] + task) if task else ["opencode"]
+
+    try:
+        os.execvp(argv[0], argv)
+    except OSError as e:
+        print(red(f"cannot exec {argv[0]}: {e}"))
+        return 127
     return 0
 
 
@@ -2411,6 +2522,8 @@ def main() -> int:
   local-llm down all
   local-llm sync                                      # after switching models
   local-llm use inkling                              # persist the default for sync/code
+  local-llm code --dry-run                          # print engine/model/sync/argv, start nothing
+  local-llm code -- git status                      # opencode run with `git status`
   local-llm tui                                       # live dashboard, s/m/l/r/q
   local-llm bench omlx qwen3-coder --runs 3            # prefill + decode, per engine
   opencode                                            # TUI, uses config model
@@ -2455,6 +2568,17 @@ the app first (--keep-app / --force leave it open). One control surface.
     p = sub.add_parser("use", help="persist the default model for sync/code")
     p.add_argument("model", help="alias (qwen, inkling, flint, gemma, raon), substring, path, or <engine>/<model>")
     p.set_defaults(func=cmd_use)
+
+    p = sub.add_parser("code", help="start the engine and attach opencode")
+    p.add_argument("--model", default=None,
+                   help="alias or <engine>/<model> (default: the persisted default)")
+    p.add_argument("--keep", dest="keep", action="store_true",
+                   help="leave MTPLX.app open (MTPLX only)")
+    p.add_argument("--dry-run", dest="dry_run", action="store_true",
+                   help="print engine/model/sync/argv and exit")
+    p.add_argument("task", nargs="*",
+                   help="task for `opencode run` (omit for the opencode TUI)")
+    p.set_defaults(func=cmd_code)
 
     p = sub.add_parser("openui", help="install the OpenUI Lang skill for generative UI")
     p.add_argument("openui_action", nargs="?", default="status",

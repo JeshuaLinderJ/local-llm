@@ -557,3 +557,138 @@ def test_sync_missing_default_keeps_config(llm):
     assert llm.cmd_sync(None) == 0
     cfg = json.loads(llm.CONFIG.read_text())
     assert cfg["model"] == "omlx/PlainE4B"
+
+
+# ------------------------------------------------------------------- code
+def _pack_model(llm):
+    mkmod(llm, "Inkling-2-Mini-MTPLX-Bare-Speed-FP16", pack=True, org="Youssofal")
+    return next(m for m in llm.scan_models() if m.name.startswith("Inkling-2-Mini"))
+
+
+def test_code_dry_run(llm, capsys, monkeypatch):
+    m = _pack_model(llm)
+
+    def boom(*a, **k):
+        raise AssertionError("must not be called")
+
+    monkeypatch.setattr(llm, "UP", {e: boom for e in llm.UP})
+    monkeypatch.setattr(llm, "cmd_sync", boom)
+    monkeypatch.setattr(llm.os, "execvp", boom)
+
+    args = types.SimpleNamespace(model="inkling", keep=False, dry_run=True, task=[])
+    assert llm.cmd_code(args) == 0
+    out = capsys.readouterr().out
+    assert m.engine == "mtplx" and "mtplx" in out
+    assert "mtplx-inkling-2-mini-bare-speed-fp16" in out
+    assert "sync" in out
+    assert "opencode" in out
+
+
+def test_code_live_attach(llm, monkeypatch):
+    _pack_model(llm)
+    monkeypatch.setattr(llm, "healthy", lambda engine, timeout=1.5: True)
+    monkeypatch.setattr(llm, "model_is_live", lambda engine, m: True)
+
+    def boom(*a, **k):
+        raise AssertionError("UP must not be called")
+
+    monkeypatch.setattr(llm, "UP", {e: boom for e in llm.UP})
+    sync = []
+    monkeypatch.setattr(llm, "cmd_sync", lambda args: sync.append(args) or 0)
+    execd = []
+    monkeypatch.setattr(llm.os, "execvp", lambda a, b: execd.append(b))
+
+    args = types.SimpleNamespace(model="inkling", keep=False, dry_run=False, task=[])
+    assert llm.cmd_code(args) == 0
+    assert sync == [None]
+    assert execd == [["opencode"]]
+
+
+def test_code_cold_start(llm, monkeypatch):
+    _pack_model(llm)
+    monkeypatch.setattr(llm, "healthy", lambda engine, timeout=1.5: False)
+    up_calls = []
+
+    def fake_up(models, query, ctx, keep_app=False):
+        up_calls.append(("mtplx", query, keep_app))
+        return 0
+
+    monkeypatch.setattr(llm, "UP", {"mtplx": fake_up})
+    sync = []
+    monkeypatch.setattr(llm, "cmd_sync", lambda args: sync.append(args) or 0)
+    execd = []
+    monkeypatch.setattr(llm.os, "execvp", lambda a, b: execd.append(b))
+
+    args = types.SimpleNamespace(model="inkling", keep=True, dry_run=False, task=[])
+    assert llm.cmd_code(args) == 0
+    assert up_calls == [("mtplx", "Inkling-2-Mini-MTPLX-Bare-Speed-FP16", True)]
+    assert sync == [None]
+
+
+def test_code_cold_start_task(llm, monkeypatch):
+    _pack_model(llm)
+    monkeypatch.setattr(llm, "healthy", lambda engine, timeout=1.5: False)
+    monkeypatch.setattr(llm, "UP", {
+        "mtplx": lambda models, query, ctx, keep_app=False: 0})
+    monkeypatch.setattr(llm, "cmd_sync", lambda args: 0)
+    execd = []
+    monkeypatch.setattr(llm.os, "execvp", lambda a, b: execd.append(b))
+
+    args = types.SimpleNamespace(model="inkling", keep=False, dry_run=False, task=["status"])
+    assert llm.cmd_code(args) == 0
+    assert execd == [["opencode", "run", "--model",
+                      "mtplx/mtplx-inkling-2-mini-bare-speed-fp16", "status"]]
+
+
+def test_code_cold_start_tui_branch(llm, monkeypatch):
+    _pack_model(llm)
+    monkeypatch.setattr(llm, "healthy", lambda engine, timeout=1.5: False)
+    monkeypatch.setattr(llm, "UP", {
+        "mtplx": lambda models, query, ctx, keep_app=False: 0})
+    monkeypatch.setattr(llm, "cmd_sync", lambda args: 0)
+    execd = []
+    monkeypatch.setattr(llm.os, "execvp", lambda a, b: execd.append(b))
+
+    args = types.SimpleNamespace(model="inkling", keep=False, dry_run=False, task=[])
+    assert llm.cmd_code(args) == 0
+    assert execd == [["opencode"]]
+
+
+def test_selected_model_honours_default(llm):
+    mkmod(llm, "DefaultModel", ctx=65536)
+    llm.ensure_dirs()
+    llm.DEFAULT.write_text(json.dumps({"model": "omlx/DefaultModel"}))
+    models = llm.scan_models()
+    m = llm.selected_model(models)
+    assert m is not None and m.name == "DefaultModel"
+
+
+def test_selected_model_config_primary_dict(llm):
+    mkmod(llm, "PlainModelA", ctx=65536)
+    _write_config(llm, {"model": {"providerID": "omlx", "model": "PlainModelA"}})
+    models = llm.scan_models()
+    m = llm.selected_model(models)
+    assert m is not None and m.name == "PlainModelA"
+
+
+def test_selected_model_falls_back_to_config_primary(llm):
+    mkmod(llm, "DefaultModel", ctx=65536)
+    llm.ensure_dirs()
+    # unresolvable: no such model under that engine
+    llm.DEFAULT.write_text(json.dumps({"model": "omlx/NoSuchModel"}))
+    _write_config(llm, {"model": "omlx/DefaultModel"})
+    m = llm.selected_model(llm.scan_models())
+    assert m is not None and m.name == "DefaultModel"
+
+
+def test_code_stops_when_sync_fails(llm, monkeypatch):
+    _pack_model(llm)
+    monkeypatch.setattr(llm, "healthy", lambda engine, timeout=1.5: True)
+    monkeypatch.setattr(llm, "model_is_live", lambda engine, m: True)
+    monkeypatch.setattr(llm, "cmd_sync", lambda args: 1)
+    execd = []
+    monkeypatch.setattr(llm.os, "execvp", lambda a, b: execd.append(b))
+
+    args = types.SimpleNamespace(model="inkling", keep=False, dry_run=False, task=[])
+    assert llm.cmd_code(args) == 1
+    assert execd == []
