@@ -1,5 +1,36 @@
 # Changelog
 
+## 1.2.0 — 2026-12-03 (`local-llm tui`)
+
+One dashboard over the existing supervisor. No config file, no settings screen,
+no new engine flags; the supervisor stays stdlib-only and the TUI is an
+optional layer.
+
+- `local-llm tui` opens a full-screen Textual dashboard: every engine, port,
+  state, model, RSS, live/last tok/s, TTFT, context, generation, thermal
+  pressure, and a 60-sample sparkline. Refreshes once per second.
+- Provenance is part of the number: `[flight]` (MTPLX per-token recorder),
+  `[log]` (oMLX per-request line, or an explicit `tok/s` token),
+  `[stats]` (oMLX derived average), `[—]` (LM Studio/Ollama publish no
+  aggregate). An unavailable value is `—`, never a fabricated `0`.
+- Keys: `s` start/stop the focused engine, `m` filterable model picker,
+  `l` last 200 log lines with `f` follow, `r` refresh, `tab` next card,
+  `q` quit.
+- All blocking work (`/v1/models`, `ps`, log tails) runs on worker threads; the
+  event loop never performs HTTP or subprocess calls.
+- `lltui/telemetry.py` and `lltui/status.py` are stdlib-only and never raise.
+  MTPLX and oMLX readers tail by `seek` with a 256 KB cap, so a 5 MB flight
+  recorder is not re-parsed every second.
+- Install the optional dependency into the interpreter that runs the script:
+  `uv pip install --python ~/.local/bin/python3 --break-system-packages textual`
+  (uv marks its managed interpreter externally managed; plain `uv pip install`
+  refuses). `requirements-tui.txt` pins the intent; `doctor` reports whether
+  `textual` imports.
+- Tests: 14 new (`tests/test_telemetry.py`, `tests/test_dashboard.py`) covering
+  live/completed/torn flight events, oMLX line + stats fallback, ignoring
+  `ABORTING` log noise, six-card rendering, provenance text, start/stop
+  exactly once, the busy guard, the log modal, and the model picker.
+
 ## 1.1.4 — 2026-12-03 (model switching, all engines)
 
 Fixes the "stuck on the previous model" case: a health check meant "an HTTP
