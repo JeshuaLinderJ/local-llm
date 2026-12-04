@@ -2679,7 +2679,43 @@ def cmd_down(args) -> int:
     return 0
 
 
+def status_json() -> int:
+    engines = []
+    any_up = False
+    for engine, meta in ENGINES.items():
+        st = read_state(engine)
+        up = healthy(engine)
+        any_up = any_up or up
+        pid = int(st.get("pid")) if st and st.get("pid") else None
+        rss_gb = None
+        if up and pid:
+            try:
+                out = run(["ps", "-o", "rss=", "-p", str(pid)], timeout=5).stdout.strip()
+                if out:
+                    rss_gb = round(int(out) / 1048576, 1)
+            except Exception:
+                rss_gb = None
+        models = [str(m.get("id")) for m in served_models(engine)] if up else []
+        entry = {
+            "engine": engine,
+            "label": meta["label"],
+            "port": meta["port"],
+            "up": bool(up),
+            "pid": pid,
+            "stale_pid": pid if (not up and st is not None) else None,
+            "rss_gb": rss_gb,
+            "models": models,
+        }
+        if engine == "mtplx":
+            entry["owner"] = "app" if mtplx_app_owned() else "headless"
+        engines.append(entry)
+    print(json.dumps({"any_up": bool(any_up), "engines": engines}, indent=2))
+    return 0
+
+
 def cmd_status(args) -> int:
+    if getattr(args, "json", False):
+        return status_json()
     any_up = False
     for engine, meta in ENGINES.items():
         st = read_state(engine)
@@ -2744,8 +2780,8 @@ def _config_primary(cfg):
     return (prov, mid)
 
 
-def strict_doctor() -> int:
-    """Compact required/optional health check. Prints failures + summary only."""
+def doctor_checks() -> list[tuple[str, bool, str, bool]]:
+    """Build the required/optional doctor checks as (name, ok, detail, required)."""
     try:
         parsed = json.loads(CONFIG.read_text())
         cfg = parsed if isinstance(parsed, dict) else None
@@ -2794,6 +2830,12 @@ def strict_doctor() -> int:
     checks.append(("textual", textual_ok,
                    "installed" if textual_ok else "not installed", False))
 
+    return checks
+
+
+def strict_doctor() -> int:
+    """Compact required/optional health check. Prints failures + summary only."""
+    checks = doctor_checks()
     for label, ok, detail, required in checks:
         if ok:
             continue
@@ -2813,7 +2855,30 @@ def strict_doctor() -> int:
     return 0
 
 
+def doctor_json() -> int:
+    checks = doctor_checks()
+
+    def _strip(s):
+        return re.sub(r"\x1b\[[0-9;]*m", "", str(s))
+
+    entries = [{"name": name, "required": bool(required), "ok": bool(ok),
+                "detail": _strip(detail)} for name, ok, detail, required in checks]
+    required = [c for c in checks if c[3]]
+    optional = [c for c in checks if not c[3]]
+    ok = not any(not c[1] for c in required)
+    obj = {
+        "ok": ok,
+        "required": {"passed": sum(1 for c in required if c[1]), "total": len(required)},
+        "optional": {"passed": sum(1 for c in optional if c[1]), "total": len(optional)},
+        "checks": entries,
+    }
+    print(json.dumps(obj, indent=2))
+    return 0 if ok else 1
+
+
 def cmd_doctor(args) -> int:
+    if getattr(args, "json", False):
+        return doctor_json()
     if getattr(args, "strict", False):
         return strict_doctor()
     print(bold("engines"))
@@ -3050,6 +3115,7 @@ the app first (--keep-app / --force leave it open). One control surface.
     p.set_defaults(func=cmd_down)
 
     p = sub.add_parser("status", help="show engines, ports and served models")
+    p.add_argument("--json", action="store_true", help="print one JSON object")
     p.set_defaults(func=cmd_status)
 
     p = sub.add_parser("tui", help="live dashboard (Textual; needs textual)")
@@ -3109,6 +3175,7 @@ the app first (--keep-app / --force leave it open). One control surface.
     p = sub.add_parser("doctor", help="check binaries, ports and versions")
     p.add_argument("--strict", action="store_true",
                    help="compact required/optional check: print only failures + summary")
+    p.add_argument("--json", action="store_true", help="print one JSON object")
     p.set_defaults(func=cmd_doctor)
 
     p = sub.add_parser("env", help="print local endpoint URLs")

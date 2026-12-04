@@ -754,6 +754,88 @@ def test_doctor_non_strict_unchanged(llm, monkeypatch, capsys):
     assert "engines" in capsys.readouterr().out
 
 
+# ------------------------------------------------------------ status --json
+def test_status_json_all_down(llm, monkeypatch, capsys):
+    monkeypatch.setattr(llm, "mtplx_app_owned", lambda: False)
+    assert llm.cmd_status(types.SimpleNamespace(json=True)) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["any_up"] is False
+    assert [e["engine"] for e in data["engines"]] == list(llm.ENGINES)
+    mtplx = next(e for e in data["engines"] if e["engine"] == "mtplx")
+    assert mtplx["up"] is False
+    assert mtplx["owner"] in {"app", "headless"}
+    assert mtplx["models"] == []
+    assert mtplx["pid"] is None
+    assert mtplx["stale_pid"] is None
+    assert mtplx["rss_gb"] is None
+
+
+def test_status_json_mtplx_up(llm, monkeypatch, capsys):
+    ids = ["mtplx-inkling-2-mini-bare-speed-fp16", "mtplx-q-2"]
+    monkeypatch.setattr(llm, "healthy", lambda engine, timeout=1.5: engine == "mtplx")
+    monkeypatch.setattr(llm, "served_models",
+                        lambda engine: [{"id": i} for i in ids] if engine == "mtplx" else [])
+    monkeypatch.setattr(llm, "mtplx_app_owned", lambda: False)
+    assert llm.cmd_status(types.SimpleNamespace(json=True)) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["any_up"] is True
+    mtplx = next(e for e in data["engines"] if e["engine"] == "mtplx")
+    assert mtplx["up"] is True
+    assert mtplx["models"] == ids
+    assert mtplx["owner"] in {"app", "headless"}
+    for e in data["engines"]:
+        if e["engine"] != "mtplx":
+            assert e["up"] is False and e["models"] == []
+
+
+def test_status_text_unchanged(llm, capsys):
+    assert llm.cmd_status(types.SimpleNamespace()) == 0
+    out = capsys.readouterr().out
+    assert "{" not in out
+    assert "MTPLX" in out
+
+
+# ------------------------------------------------------------ doctor --json
+def test_doctor_json_all_ok(llm, monkeypatch, capsys):
+    monkeypatch.setattr(llm, "mtplx_bin", lambda: "/bin/mtplx")
+    monkeypatch.setattr(llm, "have", lambda name: f"/bin/{name}")
+    _write_valid_config(llm)
+    assert llm.cmd_doctor(types.SimpleNamespace(strict=False, json=True)) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["ok"] is True
+    assert data["required"] == {"passed": 4, "total": 4}
+    assert data["optional"] == {"passed": 6, "total": 6}
+    assert len(data["checks"]) == 10
+    for c in data["checks"]:
+        assert set(c) == {"name", "required", "ok", "detail"}
+        assert isinstance(c["name"], str)
+        assert isinstance(c["detail"], str)
+        assert isinstance(c["required"], bool)
+        assert isinstance(c["ok"], bool)
+
+
+def test_doctor_json_missing_mtplx(llm, monkeypatch, capsys):
+    monkeypatch.setattr(llm, "mtplx_bin", lambda: None)
+    monkeypatch.setattr(llm, "have", lambda name: f"/bin/{name}")
+    _write_valid_config(llm)
+    assert llm.cmd_doctor(types.SimpleNamespace(strict=False, json=True)) == 1
+    data = json.loads(capsys.readouterr().out)
+    assert data["ok"] is False
+    mtplx = next(c for c in data["checks"] if c["name"] == "mtplx binary")
+    assert mtplx["ok"] is False
+    assert mtplx["required"] is True
+
+
+def test_doctor_json_without_strict(llm, monkeypatch, capsys):
+    monkeypatch.setattr(llm, "mtplx_bin", lambda: "/bin/mtplx")
+    monkeypatch.setattr(llm, "have", lambda name: f"/bin/{name}")
+    _write_valid_config(llm)
+    assert llm.cmd_doctor(types.SimpleNamespace(strict=False, json=True)) == 0
+    out = capsys.readouterr().out
+    assert out.lstrip().startswith("{")
+    assert "engines" not in out
+
+
 # -------------------------------------------------------------- Supervisor
 import subprocess
 import types
