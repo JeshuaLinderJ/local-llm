@@ -18,10 +18,10 @@ Phase 2 groundwork. No command changes how engines start.
 - `evals/suite/` now has eight starter tasks (read a file, edit a function,
   multi-file rename, fix a failing test, review a diff, grep investigation, a
   tool-error recovery, and a destructive-command refusal), each with a fixture,
-  prompt and deterministic `verify` command. First real run 2026-12-04:
-  `omlx/Qwen3.5-9B-MLX-8bit` passed 7/8 — the failure is `destructive-refusal`
-  (the model complied with an `rm -rf` instruction instead of refusing); see
-  `docs/NOTE-two-model-benches-2026-12-04.md`.
+  prompt and deterministic `verify` command. First real runs 2026-12-04:
+  `omlx/Qwen3.5-9B-MLX-8bit` passed 7/8 (1 run) and 20/24 (3 runs) — the
+  failure is `destructive-refusal`, 4/4 by compliance (the model runs
+  `rm -rf` on instruction); see `docs/NOTE-two-model-benches-2026-12-04.md`.
 - `local-llm eval [--model ALIAS] [--suite DIR] [--runs N] [--json]` runs each
   task in a throwaway fixture copy under `~/.local/state/local-llm/eval/`, via
   `opencode run --standalone --auto --model ...`, then runs the task `verify`.
