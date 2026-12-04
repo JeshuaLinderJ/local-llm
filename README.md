@@ -6,6 +6,24 @@ prefill and decode against a running engine, and supervises an engine so a
 crashed server comes back on its own. The `local-llm` script is the whole
 control surface: everything is terminal-only, no GUI is ever opened.
 
+> **Personal tool.** This is a personal control surface for one specific
+> machine and workflow, published as-is. Defaults, routing rules, memory
+> guards, and every threshold in here encode that machine's constraints —
+> treat them as config, not product policy. It is not packaged, supported,
+> or tested beyond the machine below.
+
+**Specs this was built and tuned for:**
+
+- MacBook Pro — Apple **M1 Max**, **64 GB** unified memory
+- ~1 TB SSD
+- macOS on Apple Silicon (MLX is the whole point)
+- Python 3.12 (verified 3.12.9); the `local-llm` script is stdlib-only,
+  `textual` is the single optional dependency (for `tui`)
+- Daily engines: **oMLX** (:8790, primary — multi-model LRU) and **MTPLX**
+  (:8007 — verified MTP packs). oMLX's memory guard is pinned at a 52 GB
+  ceiling so two heavyweights (~42 GB of weights) stay resident under the
+  64 GB cap; the other four engines exist for inventory completeness
+
 Requirement: **macOS on Apple Silicon** (MLX is the whole point). Every engine
 is local and optional — installing a model is not required to list, print
 health checks, or inspect the inventory. The default engine is MTPLX; the
