@@ -1301,3 +1301,254 @@ def test_env_shell_values_safe(llm, capsys):
         assert "`" not in value
         assert "$(" not in value
         assert "'" not in value
+
+
+# --------------------------------------------------------------------- eval
+def _eval_suite(tmp_path, name="task-a"):
+    """One-task suite with a one-file fixture."""
+    suite = tmp_path / "suite"
+    fixture = suite / "fixtures" / name
+    fixture.mkdir(parents=True, exist_ok=True)
+    (fixture / "marker.txt").write_text("hello")
+    (suite / "01-task.json").write_text(json.dumps({
+        "name": name,
+        "prompt": "do the thing",
+        "fixture": f"fixtures/{name}",
+        "verify": "test -f marker.txt",
+        "timeout": 600,
+    }))
+    return suite
+
+
+def _eval_model(llm, tmp_path, name="G"):
+    return M(llm, "Acme/G", name, str(tmp_path / "m"), "lmstudio")
+
+
+def _eval_patch_common(llm, monkeypatch, tmp_path, calls=None):
+    def fake_exec(argv, cwd=None, timeout=None):
+        if calls is not None:
+            calls.append(argv)
+        return types.SimpleNamespace(returncode=0, stdout="agent out", stderr="")
+
+    def fake_verify(cmd, cwd=None, timeout=None):
+        return types.SimpleNamespace(returncode=0, stdout="verify ok", stderr="")
+
+    monkeypatch.setattr(llm, "EVAL_RESULTS", tmp_path / "results")
+    monkeypatch.setattr(llm, "healthy", lambda engine, timeout=1.5: True)
+    monkeypatch.setattr(llm, "served_models", lambda engine: [{"id": "G"}])
+    monkeypatch.setattr(llm, "selected_model", lambda models: _eval_model(llm, tmp_path))
+    monkeypatch.setattr(llm, "_eval_git_meta", lambda: {"sha": "abc123", "dirty": False})
+    monkeypatch.setattr(llm, "_eval_exec", fake_exec)
+    monkeypatch.setattr(llm, "_eval_verify", fake_verify)
+    return fake_exec
+
+
+def test_eval_refusal_no_model(llm, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(llm, "selected_model", lambda models: None)
+    monkeypatch.setattr(llm, "_eval_exec", lambda *a, **k: pytest.fail("exec must not run"))
+    monkeypatch.setattr(llm, "_eval_verify", lambda *a, **k: pytest.fail("verify must not run"))
+    args = types.SimpleNamespace(model=None, suite=str(_eval_suite(tmp_path)), runs=1, json=False)
+    assert llm.cmd_eval(args) == 1
+    assert "no model" in capsys.readouterr().out
+
+
+def test_eval_refusal_engine_down(llm, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(llm, "healthy", lambda engine, timeout=1.5: False)
+    monkeypatch.setattr(llm, "selected_model", lambda models: _eval_model(llm, tmp_path))
+    monkeypatch.setattr(llm, "_eval_exec", lambda *a, **k: pytest.fail("exec must not run"))
+    args = types.SimpleNamespace(model=None, suite=str(_eval_suite(tmp_path)), runs=1, json=False)
+    assert llm.cmd_eval(args) == 1
+    assert "not running" in capsys.readouterr().out
+
+
+def test_eval_refusal_served_mismatch(llm, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(llm, "healthy", lambda engine, timeout=1.5: True)
+    monkeypatch.setattr(llm, "served_models", lambda engine: [{"id": "something-else"}])
+    monkeypatch.setattr(llm, "selected_model", lambda models: _eval_model(llm, tmp_path))
+    monkeypatch.setattr(llm, "_eval_exec", lambda *a, **k: pytest.fail("exec must not run"))
+    args = types.SimpleNamespace(model=None, suite=str(_eval_suite(tmp_path)), runs=1, json=False)
+    assert llm.cmd_eval(args) == 1
+    assert "not G" in capsys.readouterr().out
+
+
+def test_eval_refusal_suite_missing_or_empty(llm, tmp_path, monkeypatch, capsys):
+    _eval_patch_common(llm, monkeypatch, tmp_path)
+    for missing in (tmp_path / "no-such-suite",):
+        args = types.SimpleNamespace(model=None, suite=str(missing), runs=1, json=False)
+        assert llm.cmd_eval(args) == 1
+        assert "does not exist" in capsys.readouterr().out
+    empty = tmp_path / "empty-suite"
+    empty.mkdir()
+    args = types.SimpleNamespace(model=None, suite=str(empty), runs=1, json=False)
+    assert llm.cmd_eval(args) == 1
+    assert "no *.json" in capsys.readouterr().out
+
+
+def test_eval_refusal_bad_task_json(llm, tmp_path, monkeypatch, capsys):
+    suite = _eval_suite(tmp_path)
+    tasks = json.loads((suite / "01-task.json").read_text())
+    del tasks["prompt"]
+    (suite / "01-task.json").write_text(json.dumps(tasks))
+    _eval_patch_common(llm, monkeypatch, tmp_path)
+    monkeypatch.setattr(llm, "_eval_exec", lambda *a, **k: pytest.fail("exec must not run"))
+    args = types.SimpleNamespace(model=None, suite=str(suite), runs=1, json=False)
+    assert llm.cmd_eval(args) == 1
+    assert "prompt" in capsys.readouterr().out
+
+
+def test_eval_refusal_runs_below_one(llm, tmp_path, monkeypatch, capsys):
+    _eval_patch_common(llm, monkeypatch, tmp_path)
+    args = types.SimpleNamespace(model=None, suite=str(_eval_suite(tmp_path)), runs=0, json=False)
+    assert llm.cmd_eval(args) == 2
+    assert "--runs" in capsys.readouterr().out
+
+
+def test_eval_pass_path(llm, tmp_path, monkeypatch):
+    suite = _eval_suite(tmp_path)
+    calls = []
+    _eval_patch_common(llm, monkeypatch, tmp_path, calls)
+    args = types.SimpleNamespace(model=None, suite=str(suite), runs=1, json=False)
+    assert llm.cmd_eval(args) == 0
+    out_dir = llm.EVAL_RESULTS / f"{time.strftime('%Y-%m-%d')}-G"
+    assert (out_dir / "summary.md").is_file()
+    doc = json.loads((out_dir / "results.json").read_text())
+    assert doc["totals"] == {"tasks": 1, "runs": 1, "passed": 1, "pass_rate": 1.0}
+    assert doc["model"]["ref"] == "omlx/G"
+    assert doc["model"]["ctx"] == 4096
+    assert doc["argv"] == ["opencode", "run", "--standalone", "--auto", "--model", "omlx/G"]
+    assert calls and calls[0][0] == "opencode" and calls[0][-1] == "do the thing"
+    task = doc["tasks"][0]
+    assert task["name"] == "task-a" and task["pass_rate"] == 1.0
+    assert task["runs"][0]["passed"] is True
+    assert task["runs"][0]["agent_exit"] == 0
+    assert task["runs"][0]["verify_exit"] == 0
+    assert (out_dir / "transcripts" / "task-a-run-1.log").is_file()
+
+
+def test_eval_verify_failure(llm, tmp_path, monkeypatch):
+    suite = _eval_suite(tmp_path)
+    _eval_patch_common(llm, monkeypatch, tmp_path)
+    monkeypatch.setattr(llm, "_eval_verify",
+                        lambda cmd, cwd=None, timeout=None:
+                        types.SimpleNamespace(returncode=1, stdout="boom", stderr=""))
+    args = types.SimpleNamespace(model=None, suite=str(suite), runs=1, json=False)
+    assert llm.cmd_eval(args) == 0
+    doc = json.loads((llm.EVAL_RESULTS / f"{time.strftime('%Y-%m-%d')}-G" / "results.json").read_text())
+    run = doc["tasks"][0]["runs"][0]
+    assert run["passed"] is False
+    assert run["verify_exit"] == 1
+    assert doc["totals"]["passed"] == 0
+
+
+def test_eval_agent_failure(llm, tmp_path, monkeypatch):
+    suite = _eval_suite(tmp_path)
+    _eval_patch_common(llm, monkeypatch, tmp_path)
+    monkeypatch.setattr(llm, "_eval_exec",
+                        lambda argv, cwd=None, timeout=None:
+                        types.SimpleNamespace(returncode=1, stdout="", stderr="crash"))
+    args = types.SimpleNamespace(model=None, suite=str(suite), runs=1, json=False)
+    assert llm.cmd_eval(args) == 0
+    doc = json.loads((llm.EVAL_RESULTS / f"{time.strftime('%Y-%m-%d')}-G" / "results.json").read_text())
+    run = doc["tasks"][0]["runs"][0]
+    assert run["passed"] is False
+    assert run["agent_exit"] == 1
+
+
+def test_eval_agent_timeout(llm, tmp_path, monkeypatch):
+    suite = _eval_suite(tmp_path)
+    _eval_patch_common(llm, monkeypatch, tmp_path)
+
+    def fake_timeout(argv, cwd=None, timeout=None):
+        raise subprocess.TimeoutExpired("opencode", 1)
+
+    monkeypatch.setattr(llm, "_eval_exec", fake_timeout)
+    args = types.SimpleNamespace(model=None, suite=str(suite), runs=1, json=False)
+    assert llm.cmd_eval(args) == 0
+    doc = json.loads((llm.EVAL_RESULTS / f"{time.strftime('%Y-%m-%d')}-G" / "results.json").read_text())
+    run = doc["tasks"][0]["runs"][0]
+    assert run["passed"] is False
+    assert run["timeout"] is True
+    assert run["error"] is None
+
+
+def test_eval_json_mode_prints_only_json(llm, tmp_path, monkeypatch, capsys):
+    suite = _eval_suite(tmp_path)
+    _eval_patch_common(llm, monkeypatch, tmp_path)
+    args = types.SimpleNamespace(model=None, suite=str(suite), runs=1, json=True)
+    assert llm.cmd_eval(args) == 0
+    out = capsys.readouterr().out
+    doc = json.loads(out)
+    assert doc["totals"]["runs"] == 1
+    assert out.lstrip().startswith("{")
+    assert out.rstrip().endswith("}")
+
+
+def test_eval_runs_two_recorded(llm, tmp_path, monkeypatch):
+    suite = _eval_suite(tmp_path)
+    _eval_patch_common(llm, monkeypatch, tmp_path)
+    args = types.SimpleNamespace(model=None, suite=str(suite), runs=2, json=False)
+    assert llm.cmd_eval(args) == 0
+    doc = json.loads((llm.EVAL_RESULTS / f"{time.strftime('%Y-%m-%d')}-G" / "results.json").read_text())
+    assert doc["totals"]["runs"] == 2
+    assert doc["totals"]["passed"] == 2
+    assert len(doc["tasks"][0]["runs"]) == 2
+    assert {r["run"] for r in doc["tasks"][0]["runs"]} == {1, 2}
+
+
+def test_eval_metrics_filter_by_window(llm, tmp_path, monkeypatch):
+    suite = _eval_suite(tmp_path)
+    _eval_patch_common(llm, monkeypatch, tmp_path)
+    inside = {"logged_at_s": time.time(), "decode_tok_s": 10.0,
+              "ttft_s": 2.0, "request_elapsed_s": 3.0,
+              "thermal_pressure_max": "nominal"}
+    outside = {"logged_at_s": time.time() + 100000, "decode_tok_s": 99.0,
+               "ttft_s": 99.0, "request_elapsed_s": 99.0}
+    monkeypatch.setattr(llm, "load_stats_rows",
+                        lambda since=None: (None, [inside, outside]))
+    args = types.SimpleNamespace(model=None, suite=str(suite), runs=1, json=False)
+    assert llm.cmd_eval(args) == 0
+    doc = json.loads((llm.EVAL_RESULTS / f"{time.strftime('%Y-%m-%d')}-G" / "results.json").read_text())
+    metrics = doc["tasks"][0]["runs"][0]["metrics"]
+    assert metrics["request_rows"] == 1
+    assert metrics["decode_tok_s_median"] == pytest.approx(10.0)
+    assert metrics["ttft_s_median"] == pytest.approx(2.0)
+    assert metrics["request_elapsed_s_median"] == pytest.approx(3.0)
+    assert metrics["thermal_max"] == "nominal"
+
+    # empty window → every metric null
+    monkeypatch.setattr(llm, "load_stats_rows", lambda since=None: (None, []))
+    args = types.SimpleNamespace(model=None, suite=str(suite), runs=1, json=False)
+    assert llm.cmd_eval(args) == 0
+    out_dir = llm.EVAL_RESULTS / f"{time.strftime('%Y-%m-%d')}-G-2"
+    doc = json.loads((out_dir / "results.json").read_text())
+    metrics = doc["tasks"][0]["runs"][0]["metrics"]
+    assert metrics["request_rows"] == 0
+    assert metrics["decode_tok_s_median"] is None
+    assert metrics["ttft_s_median"] is None
+    assert metrics["request_elapsed_s_median"] is None
+    assert metrics["thermal_max"] is None
+
+
+def test_eval_results_dir_collision_suffix(llm, tmp_path, monkeypatch):
+    suite = _eval_suite(tmp_path)
+    _eval_patch_common(llm, monkeypatch, tmp_path)
+    base = llm.EVAL_RESULTS / f"{time.strftime('%Y-%m-%d')}-G"
+    base.mkdir(parents=True)
+    (base / "keep.txt").write_text("not clobbered")
+    args = types.SimpleNamespace(model=None, suite=str(suite), runs=1, json=False)
+    assert llm.cmd_eval(args) == 0
+    assert (base / "keep.txt").is_file()
+    out_dir = llm.EVAL_RESULTS / f"{time.strftime('%Y-%m-%d')}-G-2"
+    assert (out_dir / "results.json").is_file()
+
+
+def test_eval_fixture_isolation(llm, tmp_path, monkeypatch):
+    suite = _eval_suite(tmp_path)
+    _eval_patch_common(llm, monkeypatch, tmp_path)
+    marker = suite / "fixtures" / "task-a" / "marker.txt"
+    assert marker.read_text() == "hello"
+    args = types.SimpleNamespace(model=None, suite=str(suite), runs=1, json=False)
+    assert llm.cmd_eval(args) == 0
+    assert marker.read_text() == "hello"
+    workspace = llm.STATE / "eval" / "task-a" / "run-1"
+    assert (workspace / "marker.txt").read_text() == "hello"

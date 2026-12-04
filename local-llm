@@ -9,7 +9,7 @@ Engines and ports:
     lmstudio    1234    LM Studio headless server (lms)
     ollama      11434   GGUF (importable)
 
-Commands: list | up | down | status | tui | sync | use | code | openui | bench | stats | logs | doctor | env | supervise | unsupervise
+Commands: list | up | down | status | tui | sync | use | code | openui | bench | stats | eval | logs | doctor | env | supervise | unsupervise
 Everything is terminal-only; no GUI is ever opened.
 """
 
@@ -2663,6 +2663,332 @@ def cmd_stats(args) -> int:
     return 0
 
 
+# --------------------------------------------------------------------- eval
+EVAL_RESULTS = Path(__file__).resolve().parent / "evals/results"
+_EVAL_VERIFY_TIMEOUT = 120
+
+
+def _eval_exec(argv, cwd=None, timeout=None):
+    """Run the agent for one task. Tests monkeypatch this."""
+    return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+
+
+def _eval_verify(cmd, cwd=None, timeout=None):
+    """Run the task's verify shell command. Tests monkeypatch this."""
+    return subprocess.run(["/bin/sh", "-c", cmd], cwd=cwd, capture_output=True,
+                          text=True, timeout=timeout)
+
+
+def _eval_exc_text(piece) -> str:
+    if isinstance(piece, bytes):
+        return piece.decode("utf-8", "replace")
+    return piece if isinstance(piece, str) else ""
+
+
+def _eval_slug(provider_id: str) -> str:
+    return re.sub(r"[^A-Za-z0-9]", "-", provider_id)
+
+
+def _eval_git_meta() -> dict:
+    """SHA and dirty flag for the repo; nulls on failure."""
+    sha = dirty = None
+    try:
+        r = run(["git", "-C", str(Path(__file__).resolve().parent),
+                 "rev-parse", "HEAD"], timeout=10)
+        if r.returncode == 0:
+            sha = r.stdout.strip() or None
+        s = run(["git", "-C", str(Path(__file__).resolve().parent),
+                 "status", "--porcelain"], timeout=10)
+        if s.returncode == 0:
+            dirty = bool(s.stdout.strip())
+    except Exception:
+        sha = dirty = None
+    return {"sha": sha, "dirty": dirty}
+
+
+def _eval_rss_gb(engine: str):
+    """Engine pid RSS in GB (1 decimal); null on failure or no state."""
+    try:
+        st = read_state(engine)
+        if not st:
+            return None
+        pid = st.get("pid")
+        if not pid:
+            return None
+        r = run(["ps", "-o", "rss=", "-p", str(pid)], timeout=10)
+        if r.returncode != 0:
+            return None
+        rss_kb = float(str(r.stdout).strip())
+        return round(rss_kb / 1048576.0, 1)
+    except Exception:
+        return None
+
+
+def _eval_load_tasks(suite: Path):
+    """Load and validate task JSONs; returns (tasks, error)."""
+    tasks = []
+    for f in sorted(suite.glob("*.json")):
+        try:
+            obj = json.loads(f.read_text())
+        except Exception as e:
+            return None, f"{f.name}: invalid JSON ({e})"
+        if not isinstance(obj, dict):
+            return None, f"{f.name}: not a JSON object"
+        for key in ("name", "prompt", "fixture", "verify"):
+            if not isinstance(obj.get(key), str) or not obj[key].strip():
+                return None, f"{f.name}: missing required key '{key}'"
+        name = obj["name"].strip()
+        timeout = obj.get("timeout", 600)
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+            return None, f"{f.name}: bad timeout '{obj.get('timeout')}'"
+        fixture = suite / obj["fixture"]
+        if not fixture.is_dir():
+            return None, f"{f.name}: fixture '{obj['fixture']}' is not an existing directory"
+        tasks.append({
+            "name": name,
+            "prompt": obj["prompt"],
+            "verify": obj["verify"],
+            "fixture": fixture,
+            "timeout": timeout,
+            "file": f.name,
+        })
+    return tasks, None
+
+
+def _eval_results_dir(provider_id: str) -> Path:
+    base = EVAL_RESULTS / f"{time.strftime('%Y-%m-%d')}-{_eval_slug(provider_id)}"
+    out = base
+    suffix = 2
+    while out.exists():
+        out = Path(f"{base}-{suffix}")
+        suffix += 1
+    return out
+
+
+def _eval_row_time(row):
+    ts = row.get("logged_at_s")
+    if ts is None:
+        ts = row.get("completed_at_s")
+    return ts if _is_num(ts) else None
+
+
+def _eval_transcript(agent_out: str, agent_err: str, verify_out: str) -> str:
+    return ("--- agent stdout ---\n" + agent_out +
+            "\n--- agent stderr ---\n" + agent_err +
+            "\n--- verify ---\n" + verify_out + "\n")
+
+
+def _eval_summary_md(generated_at, git_meta, ref, suite, runs_n, tasks_out, totals) -> str:
+    day = generated_at[:10]
+    sha = git_meta.get("sha")
+    dirty = git_meta.get("dirty")
+    git_line = f"git: `{sha[:7]}` (dirty: {str(dirty).lower()})" if sha else "git: `null`"
+    pass_rate = totals.get("pass_rate")
+    pct = f"{pass_rate * 100:.1f}%" if pass_rate is not None else "—"
+    lines = [
+        f"# eval — {day}",
+        "",
+        f"- model: `{ref}`",
+        f"- {git_line}",
+        f"- suite: `{suite}`",
+        f"- runs: {runs_n} · tasks: {totals['tasks']} · passed: {totals['passed']} · pass rate: {pct}",
+        "",
+        "| task | runs | passed | median wall (s) | notes |",
+        "|---|---|---|---|---|",
+    ]
+    for t in tasks_out:
+        walls = [r["wall_s"] for r in t["runs"]]
+        med = statistics.median(walls) if walls else None
+        med_s = f"{med:.1f}" if med is not None else "—"
+        runs_pass = sum(1 for r in t["runs"] if r["passed"])
+        lines.append(f"| {t['name']} | {len(t['runs'])} | {runs_pass} | {med_s} | {t['notes'] or ''} |")
+    return "\n".join(lines) + "\n"
+
+
+def cmd_eval(args) -> int:
+    runs_n = getattr(args, "runs", 1)
+    if runs_n < 1:
+        print(red(f"eval: --runs must be >= 1 (got {runs_n})"))
+        return 2
+    json_mode = bool(getattr(args, "json", False))
+    suite = Path(args.suite).expanduser() if getattr(args, "suite", None) else \
+        Path(__file__).resolve().parent / "evals/suite"
+
+    models = scan_models()
+    if getattr(args, "model", None):
+        m, err = resolve_model_arg(models, args.model)
+        if m is None:
+            print(red(err if err else f"eval: no model matches '{args.model}'"))
+            return 1
+    else:
+        m = selected_model(models)
+        if m is None:
+            print(red("eval: no model — pass --model or run local-llm use <alias>"))
+            return 1
+
+    engine = m.engine
+    if not healthy(engine):
+        print(red(f"eval: {engine} is not running — start it with: local-llm up {engine} "
+                  f"(eval never starts an engine)"))
+        return 1
+    provider_id = model_provider_id(m)
+    served = [str(d.get("id")) for d in served_models(engine) if d.get("id")]
+    if provider_id not in served:
+        print(red(f"eval: {engine} is serving {served}, not {provider_id} — eval never switches models"))
+        return 1
+
+    if not suite.is_dir():
+        print(red(f"eval: suite directory '{suite}' does not exist"))
+        return 1
+    tasks, err = _eval_load_tasks(suite)
+    if err:
+        print(red(f"eval: {suite}: {err}"))
+        return 1
+    if not tasks:
+        print(red(f"eval: suite '{suite}' contains no *.json tasks"))
+        return 1
+
+    out_dir = _eval_results_dir(provider_id)
+    out_dir.mkdir(parents=True, exist_ok=False)
+    transcripts = out_dir / "transcripts"
+    transcripts.mkdir(parents=True, exist_ok=True)
+    work_root = STATE / "eval"
+
+    git_meta = _eval_git_meta()
+    generated_at = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) + "Z"
+    ref = f"{engine}/{provider_id}"
+    argv = ["opencode", "run", "--standalone", "--auto", "--model", ref]
+
+    task_recs = []
+    total_runs = len(tasks) * runs_n
+    progress_i = 0
+    passed_total = 0
+
+    for task in tasks:
+        runs_out = []
+        for n in range(1, runs_n + 1):
+            progress_i += 1
+            workspace = work_root / task["name"] / f"run-{n}"
+            if workspace.exists():
+                shutil.rmtree(workspace)
+            workspace.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(task["fixture"], workspace)
+
+            timeout_flag = False
+            error = None
+            agent_rc = None
+            agent_stdout = agent_stderr = ""
+            start = time.time()
+            try:
+                agent = _eval_exec(argv + [task["prompt"]], cwd=workspace,
+                                   timeout=task["timeout"])
+                agent_rc = agent.returncode
+                agent_stdout = agent.stdout or ""
+                agent_stderr = agent.stderr or ""
+            except subprocess.TimeoutExpired as e:
+                timeout_flag = True
+                agent_stdout = _eval_exc_text(getattr(e, "output", None))
+                agent_stderr = _eval_exc_text(getattr(e, "stderr", None))
+            except OSError as e:
+                error = str(e)
+            end = time.time()
+            wall_s = end - start
+
+            verify_rc = None
+            verify_out = ""
+            try:
+                verify = _eval_verify(task["verify"], cwd=workspace, timeout=_EVAL_VERIFY_TIMEOUT)
+                verify_rc = verify.returncode
+                verify_out = (verify.stdout or "") + (verify.stderr or "")
+            except subprocess.TimeoutExpired:
+                timeout_flag = True
+            except OSError as e:
+                error = error or str(e)
+
+            passed = agent_rc == 0 and verify_rc == 0 and not timeout_flag and error is None
+
+            transcript = transcripts / f"{task['name']}-run-{n}.log"
+            transcript.write_text(_eval_transcript(agent_stdout, agent_stderr, verify_out),
+                                  encoding="utf-8")
+
+            try:
+                _source, rows = load_stats_rows(since=start)
+            except Exception:
+                rows = []
+            kept = [r for r in rows
+                    if isinstance(r, dict) and _eval_row_time(r) is not None and _eval_row_time(r) <= end]
+            summary = stats_summary(kept)
+
+            run_rec = {
+                "run": n,
+                "passed": passed,
+                "timeout": timeout_flag,
+                "agent_exit": agent_rc,
+                "verify_exit": verify_rc,
+                "wall_s": round(wall_s, 1),
+                "workspace": str(workspace),
+                "transcript": str(transcript),
+                "error": error,
+                "metrics": {
+                    "request_rows": len(kept),
+                    "decode_tok_s_median": summary["metrics"]["decode_tok_s"]["median"],
+                    "ttft_s_median": summary["metrics"]["ttft_s"]["median"],
+                    "request_elapsed_s_median": summary["metrics"]["request_elapsed_s"]["median"],
+                    "thermal_max": summary["thermal_max"],
+                    "rss_gb_at_end": _eval_rss_gb(engine),
+                },
+            }
+            runs_out.append(run_rec)
+            if passed:
+                passed_total += 1
+            if not json_mode:
+                status = green("pass") if passed else red("fail")
+                print(f"{dim(f'[{progress_i}/{total_runs}]')} {task['name']} run {n}  {status}  {wall_s:.1f}s")
+
+        task_pass_count = sum(1 for r in runs_out if r["passed"])
+        if any(r["timeout"] for r in runs_out):
+            notes = "timeout"
+        elif any(r["error"] for r in runs_out):
+            notes = next(r["error"] for r in runs_out if r["error"])
+        else:
+            notes = None
+        task_recs.append({
+            "name": task["name"],
+            "pass_rate": round(task_pass_count / len(runs_out), 4) if runs_out else None,
+            "notes": notes,
+            "runs": runs_out,
+        })
+
+    pass_rate = round(passed_total / total_runs, 4) if total_runs else None
+    totals = {"tasks": len(task_recs), "runs": total_runs,
+              "passed": passed_total, "pass_rate": pass_rate}
+    results = {
+        "generated_at": generated_at,
+        "git": git_meta,
+        "model": {"ref": ref, "engine": engine, "id": provider_id,
+                  "ctx": m.ctx if m.ctx else DEFAULT_CTX},
+        "suite": str(suite),
+        "runs": runs_n,
+        "argv": argv,
+        "totals": totals,
+        "tasks": task_recs,
+    }
+    (out_dir / "results.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+    (out_dir / "summary.md").write_text(
+        _eval_summary_md(generated_at, git_meta, ref, str(suite), runs_n, task_recs, totals),
+        encoding="utf-8")
+
+    if json_mode:
+        print(json.dumps(results, indent=2))
+        return 0
+
+    pct = f"{pass_rate * 100:.1f}%" if pass_rate is not None else "—"
+    print()
+    print(f"{bold('eval')}  {dim(str(out_dir))}")
+    print(f"  {totals['tasks']} tasks · {totals['runs']} runs · {totals['passed']} passed ({pct})")
+    return 0
+
+
 def cmd_up(args) -> int:
     engine = engine_for(args.engine)
     if not engine:
@@ -3244,6 +3570,15 @@ the app first (--keep-app / --force leave it open). One control surface.
     p.add_argument("--since", default=None, help="7d, 24h, or a date (default: all)")
     p.add_argument("--json", action="store_true", help="print one JSON object")
     p.set_defaults(func=cmd_stats)
+
+    p = sub.add_parser("eval", help="run the eval suite against one local model")
+    p.add_argument("--model", default=None,
+                   help="alias, substring, or <engine>/<model> (default: the persisted default)")
+    p.add_argument("--suite", default=None,
+                   help="task dir (default: evals/suite beside this script)")
+    p.add_argument("--runs", type=int, default=1, help="repetitions per task (default 1)")
+    p.add_argument("--json", action="store_true", help="print results JSON, no progress lines")
+    p.set_defaults(func=cmd_eval)
 
     p = sub.add_parser("logs", help="show an engine log")
     p.add_argument("engine")
