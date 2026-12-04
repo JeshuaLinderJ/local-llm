@@ -4,6 +4,12 @@
 
 Phase 2 groundwork. No command changes how engines start.
 
+- Provider model declarations are now capped at 262,144 context
+  (`PROVIDER_MAX_CTX`): `sync` no longer advertises a model's raw
+  `max_position_embeddings` (Qwen4-35B-A3B declares 1M) for oMLX or the
+  single-model engines. On a 64 GB Mac the KV cache past 262k does not fit
+  beside a second resident model, and oMLX's `sampling.max_context_window`
+  now matches. MTPLX's own `MTPLX_MAX_CTX` behavior is unchanged.
 - `local-llm stats [--since WHEN] [--json]` aggregates the MTPLX request log:
   count, median/p95/min/max for decode, prefill, TTFT and elapsed, plus errors,
   memory stops, MTP acceptance, tool-parse success, thermal pressure and context

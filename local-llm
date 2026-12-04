@@ -83,6 +83,11 @@ DEFAULT_CTX = int(os.environ.get("LOCAL_LLM_CTX", "65536"))
 # that is not a working length, so advertise the same 262,144 every other local
 # model uses: it is what conversations can actually reach here.
 MTPLX_MAX_CTX = 262144
+# Same ceiling for every other engine's provider declaration: KV cache past
+# this does not fit alongside a second resident model (Qwen4 hybrid attention
+# is ~20 KB/token, so 1M ctx would be ~20 GB of KV on its own), and oMLX's
+# sampling.max_context_window now matches.
+PROVIDER_MAX_CTX = 262144
 
 MODEL_ROOTS = [
     ("mtplx", HOME / ".mtplx/models"),
@@ -1422,7 +1427,7 @@ def _provider_models(models: list[Model], engine: str, live: list[dict]) -> dict
             if engine == "lmstudio" and "nemotron" in mid.lower():
                 continue  # Nemotron stays exclusive to rapid-mlx
             m = by_path.get(os.path.realpath(mid)) if os.path.isabs(mid) else None
-            ctx = (m.ctx if m and m.ctx else DEFAULT_CTX)
+            ctx = min(m.ctx if m and m.ctx else DEFAULT_CTX, PROVIDER_MAX_CTX)
             out[mid] = {
                 "name": m.name if m else mid,
                 "limit": {"context": int(ctx), "output": DEFAULT_OUTPUT},
@@ -1436,7 +1441,7 @@ def _provider_models(models: list[Model], engine: str, live: list[dict]) -> dict
 
     for m in pool:
         name = lms.get(os.path.realpath(m.path)) or m.name
-        ctx = m.ctx or DEFAULT_CTX
+        ctx = min(m.ctx or DEFAULT_CTX, PROVIDER_MAX_CTX)
         if engine == "rapid-mlx":
             st = read_state("rapid-mlx") or {}
             ctx = int(st.get("ctx") or DEFAULT_CTX)
