@@ -1783,6 +1783,16 @@ def cmd_sync(args) -> int:
     # drop the legacy mirror so v2 never sees a stale duplicate
     cfg.pop("provider", None)
 
+    if getattr(args, "dry_run", False):
+        print(f"[dry-run] would write {CONFIG}")
+        print(f"[dry-run] primary {primary or '—'}")
+        print(f"[dry-run] small {small or '—'}")
+        counts = ", ".join(f"{e}:{len(providers.get(e, {}).get('models', {}))}"
+                           for e in ENGINES if providers.get(e))
+        print(f"[dry-run] providers {counts}")
+        print(f"[dry-run] live {', '.join(running) if running else 'none'}")
+        return 0
+
     CONFIG.parent.mkdir(parents=True, exist_ok=True)
     if CONFIG.is_file() and not CONFIG_BAK.exists():
         # keep the pristine pre-local-llm config as opencode.json.bak
@@ -2657,6 +2667,17 @@ def cmd_up(args) -> int:
     if not engine:
         print(red(f"Unknown engine '{args.engine}'. Choose: {', '.join(ENGINES)}"))
         return 2
+    if getattr(args, "dry_run", False):
+        meta = ENGINES[engine]
+        print(f"[dry-run] would start {engine} on :{meta['port']}")
+        model = getattr(args, "model", None)
+        print(f"[dry-run] model {model}" if model else "[dry-run] model (engine default)")
+        ctx = getattr(args, "ctx", None)
+        if ctx is not None:
+            print(f"[dry-run] context {ctx}")
+        if getattr(args, "keep_app", False):
+            print("[dry-run] keep MTPLX.app open")
+        return 0
     models = scan_models()
     if engine == "mtplx":
         return UP[engine](models, args.model, args.ctx,
@@ -2667,7 +2688,14 @@ def cmd_up(args) -> int:
 def cmd_down(args) -> int:
     target = (args.engine or "all").lower()
     force = bool(getattr(args, "force", False))
+    dry = bool(getattr(args, "dry_run", False))
     if target == "all":
+        if dry:
+            for e in ENGINES:
+                print(f"[dry-run] would stop {e}")
+            if force:
+                print("[dry-run] force: MTPLX.app left running")
+            return 0
         for e in ENGINES:
             stop_engine(e, force=force)
         return 0
@@ -2675,6 +2703,11 @@ def cmd_down(args) -> int:
     if not engine:
         print(red(f"Unknown engine '{target}'. Choose: all, {', '.join(ENGINES)}"))
         return 2
+    if dry:
+        print(f"[dry-run] would stop {engine}")
+        if force:
+            print("[dry-run] force: MTPLX.app left running")
+        return 0
     stop_engine(engine, force=force)
     return 0
 
@@ -3106,12 +3139,16 @@ the app first (--keep-app / --force leave it open). One control surface.
                    help=f"context window (default {DEFAULT_CTX}, or $LOCAL_LLM_CTX)")
     p.add_argument("--keep-app", dest="keep_app", action="store_true",
                    help="leave MTPLX.app open (only attach; never quit it)")
+    p.add_argument("--dry-run", dest="dry_run", action="store_true",
+                   help="print what would happen; change nothing")
     p.set_defaults(func=cmd_up)
 
     p = sub.add_parser("down", help="stop engines")
     p.add_argument("engine", nargs="?", default="all")
     p.add_argument("--force", action="store_true",
                    help="leave MTPLX.app running (it will report this stop as a crash)")
+    p.add_argument("--dry-run", dest="dry_run", action="store_true",
+                   help="print what would happen; change nothing")
     p.set_defaults(func=cmd_down)
 
     p = sub.add_parser("status", help="show engines, ports and served models")
@@ -3122,6 +3159,8 @@ the app first (--keep-app / --force leave it open). One control surface.
     p.set_defaults(func=cmd_tui)
 
     p = sub.add_parser("sync", help="rebuild ~/.config/opencode/opencode.json providers")
+    p.add_argument("--dry-run", dest="dry_run", action="store_true",
+                   help="print what would happen; change nothing")
     p.set_defaults(func=cmd_sync)
 
     p = sub.add_parser("use", help="persist the default model for sync/code")

@@ -211,6 +211,88 @@ def test_sync_atomic_replace_no_partial(llm, monkeypatch):
     assert not [p for p in llm.CONFIG.parent.iterdir() if p.name.startswith(".opencode.")]
 
 
+# --------------------------------------------------------------- --dry-run
+def _fake_up(llm, monkeypatch, calls):
+    def record(name):
+        def _f(*a, **k):
+            calls.append(name)
+            return 0
+        return _f
+    monkeypatch.setattr(llm, "UP", {n: record(n) for n in llm.ENGINES})
+
+
+def test_up_dry_run_prints_and_calls_nothing(llm, monkeypatch, capsys):
+    calls = []
+    _fake_up(llm, monkeypatch, calls)
+    assert llm.cmd_up(types.SimpleNamespace(engine="mtplx", model=None, ctx=None,
+                                             keep_app=False, dry_run=True)) == 0
+    out = capsys.readouterr().out
+    assert "[dry-run] would start mtplx on :8007" in out
+    assert "[dry-run] model (engine default)" in out
+    assert calls == []
+
+
+def test_up_dry_run_ctx_keep_app_and_model(llm, monkeypatch, capsys):
+    calls = []
+    _fake_up(llm, monkeypatch, calls)
+    assert llm.cmd_up(types.SimpleNamespace(engine="mtplx", model="inkling",
+                                             ctx=131072, keep_app=True, dry_run=True)) == 0
+    out = capsys.readouterr().out
+    assert "[dry-run] model inkling" in out
+    assert "[dry-run] context 131072" in out
+    assert "[dry-run] keep MTPLX.app open" in out
+    assert calls == []
+
+
+def test_up_dry_run_unknown_engine(llm, monkeypatch):
+    calls = []
+    _fake_up(llm, monkeypatch, calls)
+    assert llm.cmd_up(types.SimpleNamespace(engine="nope", model=None, ctx=None,
+                                             keep_app=False, dry_run=True)) == 2
+    assert calls == []
+
+
+def test_down_dry_run_all(llm, monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(llm, "stop_engine", lambda engine, **k: calls.append(engine) or False)
+    assert llm.cmd_down(types.SimpleNamespace(engine="all", force=False, dry_run=True)) == 0
+    out = capsys.readouterr().out
+    for e in llm.ENGINES:
+        assert f"[dry-run] would stop {e}" in out
+    assert calls == []
+
+
+def test_down_dry_run_force(llm, monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(llm, "stop_engine", lambda engine, **k: calls.append(engine) or False)
+    assert llm.cmd_down(types.SimpleNamespace(engine="all", force=True, dry_run=True)) == 0
+    out = capsys.readouterr().out
+    assert "[dry-run] force: MTPLX.app left running" in out
+    assert calls == []
+
+
+def test_sync_dry_run_does_not_write(llm, monkeypatch, capsys):
+    mkmod(llm, "TinyE4B", ctx=65536, org="rapid-mlx", root="hf")
+    _write_config(llm, {"model": "omlx/TinyE4B"})
+    before = llm.CONFIG.read_text()
+    openui_calls = []
+    monkeypatch.setattr(llm, "install_openui", lambda *a, **k: openui_calls.append(1) or [])
+    assert llm.cmd_sync(types.SimpleNamespace(dry_run=True)) == 0
+    out = capsys.readouterr().out
+    assert "[dry-run] would write" in out
+    assert llm.CONFIG.read_text() == before
+    assert not llm.CONFIG_BAK.exists()
+    assert openui_calls == []
+
+
+def test_sync_dry_run_no_config_dir_not_created(llm, monkeypatch, tmp_path):
+    nested = tmp_path / "nested" / "opencode.json"
+    monkeypatch.setattr(llm, "CONFIG", nested)
+    monkeypatch.setattr(llm, "CONFIG_BAK", nested.with_suffix(".json.bak"))
+    assert llm.cmd_sync(types.SimpleNamespace(dry_run=True)) == 0
+    assert not (tmp_path / "nested").exists()
+
+
 # ------------------------------------------- MTPLX serves the whole cache
 def _mtplx_cfg(llm, dirs):
     """Write the app's own config.toml: the folders MTPLX accepts models from."""
