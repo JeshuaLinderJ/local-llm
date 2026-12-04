@@ -94,6 +94,15 @@ Model is a served id or substring (default: the only one). Defaults: 3 runs,
 model name that does not match exactly one served id.
 `local-llm bench omlx qwen3-coder --runs 3`
 
+`stats` — aggregate the MTPLX request log. `stats [--since WHEN] [--json]`.
+`--since` accepts `7d`, `24h` or a date (`2026-12-01`); the default is
+everything in the log. Reports request count, median/p95/min/max for decode,
+prefill, TTFT and elapsed time, plus errors, memory stops, MTP acceptance, tool
+parse, thermal pressure and context caps. Reads
+`~/.mtplx/logs/request-log-8007.jsonl` by `seek` with a byte cap and tolerates a
+torn final line; falls back to `~/.mtplx/metrics/flight-8007.jsonl`. `--json`
+prints one object. `local-llm stats --since 30d` · `local-llm stats --json`
+
 `logs` — show an engine log. `logs <engine> [-n LINES] [-f]`. `-n` defaults to
 40 lines; `-f`/`--follow` tails. `local-llm logs mtplx -f`
 
@@ -178,6 +187,12 @@ engines publish different things. Unavailable is `—`, never a fabricated zero.
 file, and the provenance JSON's `rows[].source` says which record the figure
 came from. `bench` refuses a stopped engine rather than printing a number it
 could not measure.
+
+`stats` collapses the MTPLX request log into one sample (`--since` filters by
+time): per-metric count, median, p95, min and max, plus error count, MTP
+acceptance, tool-parse success and thermal pressure. Measured live 2026-12-03
+over 30 days: 541 requests, decode median 22.6 tok/s, acceptance 65.1%.
+`bench` measures on demand; `stats` reports what the server actually served.
 
 ## Troubleshooting
 

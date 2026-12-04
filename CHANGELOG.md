@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+Phase 2 groundwork. No command changes how engines start.
+
+- `local-llm stats [--since WHEN] [--json]` aggregates the MTPLX request log:
+  count, median/p95/min/max for decode, prefill, TTFT and elapsed, plus errors,
+  memory stops, MTP acceptance, tool-parse success, thermal pressure and context
+  caps. `--since` takes `7d`, `24h` or a date. Verified live over 30 days:
+  541 requests, decode median 22.6 tok/s, acceptance 65.1%.
+- `evals/suite/` gains six starter tasks (read a file, edit a function,
+  multi-file rename, fix a failing test, review a diff, grep investigation),
+  each with a fixture workspace, prompt and deterministic `verify` command, and
+  a suite test that checks the task files. **Content only:** the `eval` runner
+  that would execute them is not built yet, so no task has been run against a
+  model and these are not results.
+- Not yet proven, stated as such: the supervisor has not been acceptance-tested
+  by killing a live server and timing the restart; `supervise --dry-run` and
+  the unit tests are the current evidence.
+
 ## 1.3.0 — 2026-12-03 (daily driver: use, code, strict doctor, supervisor)
 
 Phase 1 of the completion plan. Four new commands and a README; `local-llm` is
