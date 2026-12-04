@@ -1,5 +1,7 @@
 """Behavioral tests for local-llm. No server, no real HOME: see conftest."""
 import json
+import re
+import shlex
 import time
 import types
 
@@ -1200,3 +1202,75 @@ def test_eval_suite_tasks_well_formed(llm):
         names.add(obj["name"])
         assert (suite / obj["fixture"]).is_dir(), f"{t.name} fixture missing"
         assert obj["verify"].strip()
+
+
+# ------------------------------------------------------------- env --shell
+def _shell_env_dict(out):
+    d = {}
+    for line in out.splitlines():
+        toks = shlex.split(line)
+        assert toks[0] == "export"
+        assert len(toks) == 2
+        k, _, v = toks[1].partition("=")
+        d[k] = v
+    return d
+
+
+def test_env_no_flags_unchanged(llm, capsys):
+    llm.cmd_env(types.SimpleNamespace(shell=False))
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 6
+    assert all("export" not in line for line in lines)
+
+
+def test_env_shell_all_down(llm, capsys):
+    llm.cmd_env(types.SimpleNamespace(shell=True))
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    for line in lines:
+        assert re.match(r"^export [A-Z0-9_]+=", line), line
+    d = _shell_env_dict(out)
+    assert d["LOCAL_LLM_ENGINE"] == "mtplx"
+    assert d["OPENAI_BASE_URL"].endswith(":8007/v1")
+    assert d["OPENAI_API_KEY"] == "local"
+    assert "LOCAL_LLM_MODEL" not in d
+    assert "OPENAI_MODEL" not in d
+    for engine in ("MTPLX", "RAPID_MLX", "OMLX", "MLX", "LMSTUDIO", "OLLAMA"):
+        assert f"LOCAL_LLM_{engine}_BASE_URL" in d
+
+
+def test_env_shell_live_mtplx(llm, capsys, monkeypatch):
+    monkeypatch.setattr(llm, "healthy", lambda engine, timeout=1.5: engine == "mtplx")
+    monkeypatch.setattr(llm, "served_models",
+                        lambda engine: [{"id": "mtplx-test-live-id"}])
+    llm.cmd_env(types.SimpleNamespace(shell=True))
+    d = _shell_env_dict(capsys.readouterr().out)
+    assert d["LOCAL_LLM_ENGINE"] == "mtplx"
+    assert d["LOCAL_LLM_MODEL"] == "mtplx-test-live-id"
+    assert d["OPENAI_MODEL"] == "mtplx-test-live-id"
+
+
+def test_env_shell_selected_non_mtplx_model(llm, capsys, monkeypatch):
+    monkeypatch.setattr(llm, "healthy", lambda engine, timeout=1.5: False)
+    monkeypatch.setattr(llm, "scan_models", lambda: [])
+    monkeypatch.setattr(llm, "selected_model",
+                        lambda models: types.SimpleNamespace(engine="omlx"))
+    monkeypatch.setattr(llm, "model_provider_id", lambda m: "Tiny")
+    llm.cmd_env(types.SimpleNamespace(shell=True))
+    d = _shell_env_dict(capsys.readouterr().out)
+    assert d["LOCAL_LLM_ENGINE"] == "omlx"
+    assert d["OPENAI_BASE_URL"].endswith(":8790/v1")
+    assert d["LOCAL_LLM_MODEL"] == "Tiny"
+    assert d["OPENAI_MODEL"] == "Tiny"
+
+
+def test_env_shell_values_safe(llm, capsys):
+    llm.cmd_env(types.SimpleNamespace(shell=True))
+    for line in capsys.readouterr().out.splitlines():
+        toks = shlex.split(line)
+        assert toks[0] == "export"
+        assert len(toks) == 2
+        value = toks[1].split("=", 1)[1]
+        assert "`" not in value
+        assert "$(" not in value
+        assert "'" not in value

@@ -19,6 +19,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import statistics
@@ -3025,7 +3026,46 @@ def cmd_tui(args) -> int:
     return 0
 
 
+def _engine_base_var(engine: str) -> str:
+    return "LOCAL_LLM_" + re.sub(r"[^A-Z0-9]", "_", engine.upper()) + "_BASE_URL"
+
+
+def _env_select() -> tuple[str, str | None]:
+    # a live MTPLX model wins: that server cannot hot-swap
+    if healthy("mtplx"):
+        for m in served_models("mtplx"):
+            if m.get("id"):
+                return "mtplx", str(m["id"])
+    m = selected_model(scan_models())
+    if m is not None:
+        return m.engine, model_provider_id(m)
+    for engine in ENGINES:
+        if healthy(engine):
+            for m in served_models(engine):
+                if m.get("id"):
+                    return engine, str(m["id"])
+    return "mtplx", None
+
+
+def _env_shell() -> int:
+    engine, model_id = _env_select()
+    lines: list[tuple[str, str]] = [("LOCAL_LLM_ENGINE", engine)]
+    if model_id:
+        lines.append(("LOCAL_LLM_MODEL", model_id))
+    lines.append(("OPENAI_BASE_URL", f"http://127.0.0.1:{ENGINES[engine]['port']}/v1"))
+    lines.append(("OPENAI_API_KEY", "local"))
+    if model_id:
+        lines.append(("OPENAI_MODEL", model_id))
+    for name, meta in ENGINES.items():
+        lines.append((_engine_base_var(name), f"http://127.0.0.1:{meta['port']}/v1"))
+    for k, v in lines:
+        print(f"export {k}={shlex.quote(v)}")
+    return 0
+
+
 def cmd_env(args) -> int:
+    if getattr(args, "shell", False):
+        return _env_shell()
     for engine, meta in ENGINES.items():
         print(f"{engine:<10} http://127.0.0.1:{meta['port']}/v1")
     return 0
@@ -3218,6 +3258,8 @@ the app first (--keep-app / --force leave it open). One control surface.
     p.set_defaults(func=cmd_doctor)
 
     p = sub.add_parser("env", help="print local endpoint URLs")
+    p.add_argument("--shell", action="store_true",
+                   help='print export lines for eval "$(local-llm env --shell)"')
     p.set_defaults(func=cmd_env)
 
     p = sub.add_parser("supervise", help="install a launchd supervisor that restarts the engine on crash")
