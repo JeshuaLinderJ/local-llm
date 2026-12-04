@@ -103,6 +103,21 @@ parse, thermal pressure and context caps. Reads
 torn final line; falls back to `~/.mtplx/metrics/flight-8007.jsonl`. `--json`
 prints one object. `local-llm stats --since 30d` · `local-llm stats --json`
 
+`eval` — run a task suite against one local model. `eval [--model ALIAS] [--suite DIR] [--runs N] [--json]`.
+`--model` is an alias/substring/`<engine>/<model>` (default: the persisted
+default). `--suite` defaults to `evals/suite` beside the script. For each task
+and run it copies the task fixture into a throwaway workspace under
+`~/.local/state/local-llm/eval/`, runs
+`opencode run --standalone --auto --model <engine>/<id> <prompt>`, then runs the
+task's `verify` command in that workspace. It never starts or switches engines,
+and it refuses a stopped engine, a serving-id mismatch, and a malformed suite
+before running anything. Results go to
+`evals/results/<YYYY-MM-DD>-<model-slug>/` (a `-2`, `-3` suffix avoids
+clobbering) as `results.json` and `summary.md`, with one transcript per run.
+`--json` prints only the results object. **Runner and tests are in place; the
+suite has not been run against a real model yet, so these are not model
+results.** `local-llm eval --model inkling --runs 1`
+
 `logs` — show an engine log. `logs <engine> [-n LINES] [-f]`. `-n` defaults to
 40 lines; `-f`/`--follow` tails. `local-llm logs mtplx -f`
 

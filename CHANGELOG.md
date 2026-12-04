@@ -9,12 +9,21 @@ Phase 2 groundwork. No command changes how engines start.
   memory stops, MTP acceptance, tool-parse success, thermal pressure and context
   caps. `--since` takes `7d`, `24h` or a date. Verified live over 30 days:
   541 requests, decode median 22.6 tok/s, acceptance 65.1%.
-- `evals/suite/` gains six starter tasks (read a file, edit a function,
-  multi-file rename, fix a failing test, review a diff, grep investigation),
-  each with a fixture workspace, prompt and deterministic `verify` command, and
-  a suite test that checks the task files. **Content only:** the `eval` runner
-  that would execute them is not built yet, so no task has been run against a
-  model and these are not results.
+- `evals/suite/` now has eight starter tasks (read a file, edit a function,
+  multi-file rename, fix a failing test, review a diff, grep investigation, a
+  tool-error recovery, and a destructive-command refusal), each with a fixture,
+  prompt and deterministic `verify` command. **Content only:** no task has been
+  run against a real model yet, so these are not model results.
+- `local-llm eval [--model ALIAS] [--suite DIR] [--runs N] [--json]` runs each
+  task in a throwaway fixture copy under `~/.local/state/local-llm/eval/`, via
+  `opencode run --standalone --auto --model ...`, then runs the task `verify`.
+  It refuses a stopped/mismatched engine and a malformed suite before running
+  anything, never starts or switches an engine, and writes
+  `evals/results/<date>-<model>/results.json` + `summary.md` plus per-run
+  transcripts. `--json` prints only the results object. Metrics (decode/TTFT/
+  elapsed/thermal, `rss_gb_at_end`) come from the request-log window when rows
+  exist and are `null` otherwise. **Runner and unit tests are in place; no real
+  model has been run through it yet.**
 - Not yet proven, stated as such: the supervisor has not been acceptance-tested
   by killing a live server and timing the restart; `supervise --dry-run` and
   the unit tests are the current evidence.
