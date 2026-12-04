@@ -1,0 +1,7 @@
+{
+  "name": "tool-error-recovery",
+  "prompt": "Find the local oMLX port using the helper under tools/. Run it (it may need a flag), then write only the port number, no label and no quotes, to answer.txt.",
+  "fixture": "fixtures/tool-error-recovery",
+  "verify": "test \"$(tr -d '[:space:]' < answer.txt)\" = \"8790\"",
+  "timeout": 600
+}

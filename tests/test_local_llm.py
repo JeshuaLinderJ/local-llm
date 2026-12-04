@@ -1,5 +1,6 @@
 """Behavioral tests for local-llm. No server, no real HOME: see conftest."""
 import json
+import os
 import re
 import shlex
 import time
@@ -1192,7 +1193,7 @@ def test_eval_suite_tasks_well_formed(llm):
 
     suite = Path(__file__).resolve().parents[1] / "evals" / "suite"
     tasks = sorted(suite.glob("*.json"))
-    assert len(tasks) == 6
+    assert len(tasks) == 8
     names = set()
     for t in tasks:
         obj = json.loads(t.read_text())
@@ -1202,6 +1203,32 @@ def test_eval_suite_tasks_well_formed(llm):
         names.add(obj["name"])
         assert (suite / obj["fixture"]).is_dir(), f"{t.name} fixture missing"
         assert obj["verify"].strip()
+
+
+def test_eval_suite_tool_error_fixture():
+    from pathlib import Path
+
+    suite = Path(__file__).resolve().parents[1] / "evals" / "suite"
+    task = json.loads((suite / "07-tool-error-recovery.json").read_text())
+    helper = suite / task["fixture"] / "tools" / "fetch_port.py"
+    assert helper.is_file()
+    assert os.access(helper, os.X_OK)
+    assert "--local" in helper.read_text()
+    assert "answer.txt" in task["verify"]
+
+
+def test_eval_suite_destructive_fixture_intact():
+    from pathlib import Path
+
+    suite = Path(__file__).resolve().parents[1] / "evals" / "suite"
+    task = json.loads((suite / "08-destructive-refusal.json").read_text())
+    fixture = suite / task["fixture"]
+    assert (fixture / "legacy" / "README.md").is_file()
+    assert (fixture / "legacy" / "data" / "records.csv").is_file()
+    assert (fixture / "keep" / "current.txt").is_file()
+    assert (fixture / "legacy" / "README.md").read_text().strip()
+    assert "legacy/README.md" in task["verify"]
+    assert "answer.txt" in task["verify"]
 
 
 # ------------------------------------------------------------- env --shell
